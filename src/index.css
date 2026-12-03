@@ -1,0 +1,59 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  /* White Mode (Day Salon Vibe) */
+  --color-bg: #F4F6F9;
+  --color-surface: #FFFFFF;
+  --color-elevated: #F8FAFC;
+  --color-border: #E2E8F0;
+  --color-text-primary: #0F172A;
+  --color-text-muted: #64748B;
+  --color-brand-orange: #EA580C;
+  --color-brand-gold: #D97706;
+  --color-success: #059669;
+  --color-warning: #D97706;
+  --color-danger: #DC2626;
+  color-scheme: light;
+}
+
+html.dark {
+  /* Dark Mode (Default - Night Lounge Vibe) */
+  --color-bg: #121214;
+  --color-surface: #1C1C21;
+  --color-elevated: #26262C;
+  --color-border: #2E2E36;
+  --color-text-primary: #F8FAFC;
+  --color-text-muted: #94A3B8;
+  --color-brand-orange: #FF5E1A;
+  --color-brand-gold: #F59E0B;
+  --color-success: #10B981;
+  --color-warning: #FBBF24;
+  --color-danger: #EF4444;
+  color-scheme: dark;
+}
+
+@layer base {
+  body {
+    background-color: var(--color-bg);
+    color: var(--color-text-primary);
+    font-family: 'Cairo', system-ui, -apple-system, sans-serif;
+    transition: background-color 0.2s ease, color 0.2s ease;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.brand-gradient-text {
+  background: linear-gradient(135deg, #F59E0B 0%, #FF5E1A 60%, #EA580C 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+.brand-gradient-bg {
+  background: linear-gradient(135deg, #FF5E1A 0%, #F59E0B 100%);
+}

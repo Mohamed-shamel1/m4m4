@@ -1,0 +1,644 @@
+import 'fake-indexeddb/auto';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { M4m4Database } from '../../db/database';
+import { seedDatabaseIfEmpty } from '../../db/seed';
+import { adjustCatalogStock } from '../adminService';
+import {
+  buildBackupPayload,
+  generateOrdersCSV,
+  importDatabaseJSON,
+} from '../backupService';
+import {
+  filterCustomerSuggestions,
+  getCustomerSummaries,
+  settleCustomerCredit,
+} from '../customerLedgerService';
+import { recordExpenseOrAdvance } from '../expenseService';
+import {
+  buildWhatsAppShareUrl,
+  formatWhatsAppPhone,
+  formatWhatsAppReport,
+  getDailyReport,
+  getLocalDateString,
+  setDailyOpeningFloat,
+  settleBarberAccount,
+} from '../shiftClosingService';
+import {
+  addItemToTab,
+  assignBarberFromQueue,
+  calculateLivePsCost,
+  calculateMagicRounding,
+  calculateSegmentBreakdowns,
+  checkoutTab,
+  createWalkInCashOrder,
+  formatDurationHMS,
+  getTargetDurationStatus,
+  startPsSession,
+  switchPlayMode,
+  togglePauseSession,
+  transferDevice,
+  updateTabItemQty,
+  voidActiveTab,
+} from '../timerBillingService';
+
+function createTestDb(name: string): M4m4Database {
+  return new M4m4Database(name);
+}
+
+describe('Phase 1 DB & Business Logic Services', () => {
+  let testDb: M4m4Database;
+
+  beforeEach(async () => {
+    vi.useRealTimers();
+    testDb = createTestDb(`test_m4m4_${Math.random().toString(36).slice(2)}`);
+    await seedDatabaseIfEmpty(testDb);
+  });
+
+  it('seeds initial master data idempotently', async () => {
+    expect(await testDb.devices.count()).toBe(4);
+    expect(await testDb.barbers.count()).toBe(2);
+    expect(await testDb.catalog.count()).toBe(7);
+    expect(await testDb.settings.count()).toBe(4);
+
+    // Calling seed again should not duplicate records
+    await seedDatabaseIfEmpty(testDb);
+    expect(await testDb.devices.count()).toBe(4);
+    expect(await testDb.barbers.count()).toBe(2);
+  });
+
+  it('calculates live PS cost across segments and paused durations', () => {
+    const t0 = 1_700_000_000_000;
+    const t30 = t0 + 30 * 60_000;
+    const t60 = t0 + 60 * 60_000;
+
+    // 30 min Single (60 EGP/hr = 30 EGP) + 30 min Multi (80 EGP/hr = 40 EGP) = 70 EGP
+    const res = calculateLivePsCost(
+      {
+        segments: [
+          { mode: 'single', startTime: t0, endTime: t30, hourlyRate: 60 },
+          { mode: 'multi', startTime: t30, endTime: null, hourlyRate: 80 },
+        ],
+        pausedAt: null,
+        totalPausedMs: 0,
+      },
+      t60,
+    );
+
+    expect(res.totalMinutes).toBe(60);
+    expect(res.rawCost).toBe(70);
+    expect(res.currentMode).toBe('multi');
+
+    // Single segment of 45 min with 15 min active pause -> 30 min effective -> 25 EGP @ 50/hr
+    const pausedRes = calculateLivePsCost(
+      {
+        segments: [
+          { mode: 'single', startTime: t0, endTime: null, hourlyRate: 50 },
+        ],
+        pausedAt: t0 + 30 * 60_000,
+        totalPausedMs: 0,
+      },
+      t0 + 45 * 60_000,
+    );
+
+    expect(pausedRes.totalMinutes).toBe(30);
+    expect(pausedRes.rawCost).toBe(25);
+  });
+
+  it('switches play mode, toggles pause, and transfers device cleanly', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const base = new Date('2026-12-02T14:00:00Z').getTime();
+    vi.setSystemTime(base);
+
+    const devices = await testDb.devices.toArray();
+    const dev1 = devices[0];
+    const dev2 = devices[1];
+
+    const tabId = (await testDb.active_tabs.add({
+      customerName: 'محمد',
+      customerPhone: '01000000000',
+      deviceId: dev1.id!,
+      targetDurationMin: null,
+      inBarberQueue: false,
+      queueAddedAt: null,
+      createdAt: base,
+      pausedAt: null,
+      totalPausedMs: 0,
+      segments: [
+        {
+          mode: 'single',
+          startTime: base,
+          endTime: null,
+          hourlyRate: dev1.singleRate,
+        },
+      ],
+      items: [],
+    }))!;
+
+    // Advance 10 min and switch to multi
+    vi.setSystemTime(base + 10 * 60_000);
+    const switched = await switchPlayMode(
+      tabId,
+      'multi',
+      dev1.multiRate,
+      testDb,
+    );
+    expect(switched.segments).toHaveLength(2);
+    expect(switched.segments[0].endTime).toBe(base + 10 * 60_000);
+    expect(switched.segments[1].mode).toBe('multi');
+    expect(switched.segments[1].endTime).toBeNull();
+
+    // Pause for 5 minutes then resume
+    await togglePauseSession(tabId, testDb);
+    vi.setSystemTime(base + 15 * 60_000);
+    const resumed = await togglePauseSession(tabId, testDb);
+    expect(resumed.pausedAt).toBeNull();
+    expect(resumed.totalPausedMs).toBe(5 * 60_000);
+
+    // Transfer to dev2
+    const transferred = await transferDevice(tabId, dev2.id!, testDb);
+    expect(transferred.deviceId).toBe(dev2.id);
+
+    // Create another tab on dev1 and verify transferring tabId back to dev1 fails
+    await testDb.active_tabs.add({
+      customerName: 'كريم',
+      customerPhone: '',
+      deviceId: dev1.id!,
+      targetDurationMin: null,
+      inBarberQueue: false,
+      queueAddedAt: null,
+      createdAt: base,
+      pausedAt: null,
+      totalPausedMs: 0,
+      segments: [],
+      items: [],
+    });
+
+    await expect(transferDevice(tabId, dev1.id!, testDb)).rejects.toThrow();
+  });
+
+  it('rounds bills to nearest 5 EGP accurately', () => {
+    expect(calculateMagicRounding(72)).toEqual({
+      roundedTotal: 70,
+      roundingDiff: -2,
+    });
+    expect(calculateMagicRounding(73)).toEqual({
+      roundedTotal: 75,
+      roundingDiff: 2,
+    });
+    expect(calculateMagicRounding(100)).toEqual({
+      roundedTotal: 100,
+      roundingDiff: 0,
+    });
+  });
+
+  it('checks out tab atomically, decrements tracked stock, and deletes active tab', async () => {
+    const now = Date.now();
+    const pepsi = (await testDb.catalog.toArray()).find(
+      (c) => c.name === 'بيبسي كانز',
+    )!;
+    const initialStock = pepsi.stockCount!;
+
+    const tabId = (await testDb.active_tabs.add({
+      customerName: 'عمر',
+      customerPhone: '01112223334',
+      deviceId: null,
+      targetDurationMin: null,
+      inBarberQueue: false,
+      queueAddedAt: null,
+      createdAt: now - 30 * 60_000,
+      pausedAt: null,
+      totalPausedMs: 0,
+      segments: [
+        {
+          mode: 'single',
+          startTime: now - 30 * 60_000,
+          endTime: null,
+          hourlyRate: 50,
+        },
+      ],
+      items: [
+        {
+          id: 'item-1',
+          category: 'drink',
+          catalogId: pepsi.id!,
+          name: pepsi.name,
+          price: pepsi.price,
+          qty: 2,
+        },
+      ],
+    }))!;
+
+    const order = await checkoutTab(tabId, 'cash', 75, 0, testDb);
+    expect(order.id).toBeDefined();
+    expect(order.drinksTotal).toBe(50);
+    expect(order.psTotal).toBeCloseTo(25, 1);
+
+    const updatedPepsi = await testDb.catalog.get(pepsi.id!);
+    expect(updatedPepsi?.stockCount).toBe(initialStock - 2);
+    expect(await testDb.active_tabs.get(tabId)).toBeUndefined();
+  });
+
+  it('logs void_log only when elapsed PS time exceeds 10 minutes', async () => {
+    const now = Date.now();
+    const shortTabId = (await testDb.active_tabs.add({
+      customerName: 'سريع',
+      customerPhone: '',
+      deviceId: null,
+      targetDurationMin: null,
+      inBarberQueue: false,
+      queueAddedAt: null,
+      createdAt: now - 5 * 60_000,
+      pausedAt: null,
+      totalPausedMs: 0,
+      segments: [
+        {
+          mode: 'single',
+          startTime: now - 5 * 60_000,
+          endTime: null,
+          hourlyRate: 50,
+        },
+      ],
+      items: [],
+    }))!;
+
+    const shortRes = await voidActiveTab(shortTabId, 'خطأ إدخال', testDb);
+    expect(shortRes.voidLogged).toBe(false);
+    expect(await testDb.expenses_and_logs.count()).toBe(0);
+
+    const longTabId = (await testDb.active_tabs.add({
+      customerName: 'طويل',
+      customerPhone: '',
+      deviceId: null,
+      targetDurationMin: null,
+      inBarberQueue: false,
+      queueAddedAt: null,
+      createdAt: now - 15 * 60_000,
+      pausedAt: null,
+      totalPausedMs: 0,
+      segments: [
+        {
+          mode: 'single',
+          startTime: now - 15 * 60_000,
+          endTime: null,
+          hourlyRate: 60,
+        },
+      ],
+      items: [],
+    }))!;
+
+    const longRes = await voidActiveTab(longTabId, 'انقطاع الكهرباء', testDb);
+    expect(longRes.voidLogged).toBe(true);
+    const logs = await testDb.expenses_and_logs.toArray();
+    expect(logs).toHaveLength(1);
+    expect(logs[0].type).toBe('void_log');
+    expect(logs[0].note).toContain('انقطاع الكهرباء');
+  });
+
+  it('computes daily report, barber settlements across pay models, and WhatsApp text', async () => {
+    const now = Date.now();
+    const today = getLocalDateString(now);
+
+    // Clear barbers to test all 3 pay models cleanly
+    await testDb.barbers.clear();
+    const bPercentId = (await testDb.barbers.add({
+      name: 'حلاق نسبة',
+      payModel: 'percent',
+      payValue: 50,
+      isActive: true,
+    }))!;
+    const bDailyId = (await testDb.barbers.add({
+      name: 'حلاق يومية',
+      payModel: 'daily',
+      payValue: 150,
+      isActive: true,
+    }))!;
+    const bRentId = (await testDb.barbers.add({
+      name: 'حلاق إيجار',
+      payModel: 'rent',
+      payValue: 100,
+      isActive: true,
+    }))!;
+
+    await testDb.orders.bulkAdd([
+      {
+        closedAt: now,
+        customerName: 'عميل 1',
+        customerPhone: '',
+        psTotal: 100,
+        barberTotal: 200,
+        drinksTotal: 50,
+        roundingDiff: 0,
+        finalPaid: 350,
+        paymentMethod: 'cash',
+        itemsSnapshot: {
+          psMinutes: 120,
+          segments: [],
+          items: [
+            {
+              id: '1',
+              category: 'barber',
+              catalogId: 1,
+              name: 'قص شعر',
+              price: 200,
+              qty: 1,
+              barberId: bPercentId,
+              barberName: 'حلاق نسبة',
+              lineTotal: 200,
+            },
+          ],
+        },
+      },
+      {
+        closedAt: now,
+        customerName: 'عميل 2',
+        customerPhone: '',
+        psTotal: 0,
+        barberTotal: 250,
+        drinksTotal: 0,
+        roundingDiff: 0,
+        finalPaid: 250,
+        paymentMethod: 'wallet',
+        itemsSnapshot: {
+          psMinutes: 0,
+          segments: [],
+          items: [
+            {
+              id: '2',
+              category: 'barber',
+              catalogId: 1,
+              name: 'شغل',
+              price: 250,
+              qty: 1,
+              barberId: bRentId,
+              barberName: 'حلاق إيجار',
+              lineTotal: 250,
+            },
+          ],
+        },
+      },
+    ]);
+
+    await testDb.expenses_and_logs.bulkAdd([
+      {
+        type: 'drawer_expense',
+        amount: 50,
+        barberId: null,
+        note: 'شاي وسكر',
+        createdAt: now,
+      },
+      {
+        type: 'pocket_expense',
+        amount: 30,
+        barberId: null,
+        note: 'مستلزمات',
+        createdAt: now,
+      },
+      {
+        type: 'barber_advance',
+        amount: 40,
+        barberId: bPercentId,
+        note: 'سلفة',
+        createdAt: now,
+      },
+    ]);
+
+    await setDailyOpeningFloat(today, 100, testDb);
+
+    const report = await getDailyReport(today, testDb);
+    expect(report.totalRevenue).toBe(600);
+    expect(report.dailyFixedCostTarget).toBe(200);
+    // Net Operating Contribution = 600 - (100+150+150) - (50+30) = 120 < 200
+    expect(report.netOperatingContribution).toBe(120);
+    expect(report.isBreakEvenReached).toBe(false);
+    expect(report.breakEvenPercent).toBe(60);
+    // Actual Cash Drawer = 100 (float) + 350 (cash) - (50 + 40) = 360
+    expect(report.openingCashFloat).toBe(100);
+    expect(report.actualCashDrawer).toBe(360);
+    expect(report.walletTotal).toBe(250);
+
+    const sPercent = report.barberSettlements.find(
+      (b) => b.barberId === bPercentId,
+    )!;
+    expect(sPercent.earnedAmount).toBe(100);
+    expect(sPercent.netPayableToBarber).toBe(60);
+
+    // Settle remaining 60 EGP for sPercent -> net becomes 0, drawer drops by 60, net profit unchanged
+    await settleBarberAccount(
+      bPercentId,
+      sPercent.barberName,
+      sPercent.netPayableToBarber,
+      today,
+      testDb,
+    );
+    const settledReport = await getDailyReport(today, testDb);
+    expect(
+      settledReport.barberSettlements.find((b) => b.barberId === bPercentId)!
+        .netPayableToBarber,
+    ).toBe(0);
+    expect(settledReport.actualCashDrawer).toBe(300);
+    expect(settledReport.trueNetProfit).toBe(-80);
+
+    const sDaily = report.barberSettlements.find(
+      (b) => b.barberId === bDailyId,
+    )!;
+    expect(sDaily.earnedAmount).toBe(150);
+
+    const sRent = report.barberSettlements.find(
+      (b) => b.barberId === bRentId,
+    )!;
+    expect(sRent.earnedAmount).toBe(150); // 250 services - 100 rent
+
+    // True Net Profit = 600 - ((100 + 150 + 150) + (50 + 30) + 200) = -80
+    expect(report.trueNetProfit).toBe(-80);
+
+    const waText = formatWhatsAppReport(report);
+    expect(waText).toContain('تقفيلة اليوم');
+    expect(waText).toContain('360 ج.م');
+  });
+
+  it('exports/imports JSON backup atomically and generates BOM CSV for Excel', async () => {
+    const payload = await buildBackupPayload(testDb);
+    const json = JSON.stringify(payload);
+
+    await testDb.devices.clear();
+    expect(await testDb.devices.count()).toBe(0);
+
+    const restored = await importDatabaseJSON(json, testDb);
+    expect(restored.restoredRecords).toBeGreaterThan(0);
+    expect(await testDb.devices.count()).toBe(4);
+
+    await expect(importDatabaseJSON('{"bad":true}', testDb)).rejects.toThrow();
+
+    const csv = generateOrdersCSV([
+      {
+        id: 1,
+        closedAt: Date.now(),
+        customerName: 'أحمد علي',
+        customerPhone: '01149711453',
+        psTotal: 50,
+        barberTotal: 80,
+        drinksTotal: 20,
+        roundingDiff: 0,
+        finalPaid: 150,
+        paymentMethod: 'cash',
+        itemsSnapshot: { psMinutes: 60, segments: [], items: [] },
+      },
+    ]);
+    expect(csv.startsWith('\uFEFF')).toBe(true);
+    expect(csv).toContain('أحمد علي');
+    expect(csv).toContain('كاش');
+  });
+
+  it('supports Phase 2 session start, queue assignment, walk-in cash, stock, and credit settlement', async () => {
+    const devices = await testDb.devices.toArray();
+    const barbers = await testDb.barbers.toArray();
+    const catalog = await testDb.catalog.toArray();
+
+    const ps5 = devices[0];
+    const barber = barbers[0];
+    const haircut = catalog.find((c) => c.category === 'barber')!;
+    const pepsi = catalog.find((c) => c.name === 'بيبسي كانز')!;
+
+    // Start PS session with barber queue enabled
+    const tab = await startPsSession(
+      {
+        deviceId: ps5.id!,
+        mode: 'single',
+        hourlyRate: ps5.singleRate,
+        targetDurationMin: 30,
+        customerName: 'يوسف',
+        customerPhone: '01099887766',
+        inBarberQueue: true,
+      },
+      testDb,
+    );
+    expect(tab.id).toBeDefined();
+    expect(tab.inBarberQueue).toBe(true);
+
+    // Prevent double-starting occupied device
+    await expect(
+      startPsSession(
+        {
+          deviceId: ps5.id!,
+          mode: 'single',
+          hourlyRate: ps5.singleRate,
+          targetDurationMin: null,
+          customerName: 'آخر',
+          customerPhone: '',
+          inBarberQueue: false,
+        },
+        testDb,
+      ),
+    ).rejects.toThrow();
+
+    // Assign from queue -> adds barber cut & clears queue flag
+    const afterQueue = await assignBarberFromQueue(
+      tab.id!,
+      haircut,
+      barber,
+      testDb,
+    );
+    expect(afterQueue.inBarberQueue).toBe(false);
+    expect(afterQueue.items).toHaveLength(1);
+
+    // Add drink and increment qty
+    await addItemToTab(tab.id!, pepsi, undefined, testDb);
+    const updatedTab = await updateTabItemQty(
+      tab.id!,
+      (await testDb.active_tabs.get(tab.id!))!.items[1].id,
+      1,
+      testDb,
+    );
+    expect(updatedTab.items[1].qty).toBe(2);
+
+    // Check segment breakdowns, duration formatting & target warning helper
+    expect(formatDurationHMS(3661)).toBe('01:01:01');
+    const breakdowns = calculateSegmentBreakdowns(updatedTab, Date.now());
+    expect(breakdowns).toHaveLength(1);
+    expect(getTargetDurationStatus(updatedTab, 26 * 60_000).isWarning).toBe(
+      true,
+    );
+    expect(getTargetDurationStatus(updatedTab, 31 * 60_000).isOvertime).toBe(
+      true,
+    );
+
+    // Walk-in cash sale decrements stock immediately and is excluded from customer directory
+    const beforeStock = (await testDb.catalog.get(pepsi.id!))!.stockCount!;
+    const walkInOrder = await createWalkInCashOrder(
+      { catalogItem: pepsi, qty: 1 },
+      testDb,
+    );
+    expect(walkInOrder.paymentMethod).toBe('cash');
+    expect((await testDb.catalog.get(pepsi.id!))!.stockCount).toBe(
+      beforeStock - 1,
+    );
+
+    const summariesBeforeCheckout = await getCustomerSummaries(testDb);
+    expect(
+      summariesBeforeCheckout.some(
+        (s) => s.customerName === 'زبون نقدي طيار',
+      ),
+    ).toBe(false);
+
+    // WhatsApp phone formatting & share URL
+    expect(formatWhatsAppPhone('01149711453')).toBe('201149711453');
+    expect(formatWhatsAppPhone('+201149711453')).toBe('201149711453');
+    const todayReport = await getDailyReport(getLocalDateString(), testDb);
+    expect(buildWhatsAppShareUrl(todayReport).startsWith('https://wa.me/201149711453?text=')).toBe(
+      true,
+    );
+
+    // Checkout PS tab on credit, then verify customer ledger & credit settlement
+    await checkoutTab(tab.id!, 'credit', 130, 0, testDb);
+    const summaries = await getCustomerSummaries(testDb);
+    const youssef = summaries.find((s) => s.customerPhone === '01099887766')!;
+    expect(youssef.unpaidCreditTotal).toBe(130);
+    expect(youssef.favoriteBarber).toBe(barber.name);
+
+    const settled = await settleCustomerCredit(
+      youssef.creditOrderIds,
+      'wallet',
+      testDb,
+    );
+    expect(settled.settledCount).toBe(1);
+    expect(settled.settledAmount).toBe(130);
+    const afterSettle = await getCustomerSummaries(testDb);
+    expect(
+      afterSettle.find((s) => s.customerPhone === '01099887766')!
+        .unpaidCreditTotal,
+    ).toBe(0);
+
+    // Expense recording & stock adjustment
+    await recordExpenseOrAdvance(
+      { type: 'drawer_expense', amount: 25, note: 'خامات' },
+      testDb,
+    );
+    const newStock = await adjustCatalogStock(pepsi.id!, 12, testDb);
+    expect(newStock).toBe(beforeStock - 3 + 12);
+
+    // Last-4-digits phone search & top-5 frequency sorting
+    const matches = filterCustomerSuggestions(
+      [
+        { customerName: 'عميل أ', customerPhone: '01149711453', visitsCount: 2 },
+        { customerName: 'عميل ب', customerPhone: '01099887766', visitsCount: 9 },
+        { customerName: 'عميل ج', customerPhone: '01200001453', visitsCount: 5 },
+      ],
+      '1453',
+      5,
+    );
+    expect(matches.map((m) => m.customerName)).toEqual(['عميل أ', 'عميل ج']);
+    const topEmpty = filterCustomerSuggestions(
+      [
+        { customerName: '1', customerPhone: '', visitsCount: 10 },
+        { customerName: '2', customerPhone: '', visitsCount: 9 },
+        { customerName: '3', customerPhone: '', visitsCount: 8 },
+        { customerName: '4', customerPhone: '', visitsCount: 7 },
+        { customerName: '5', customerPhone: '', visitsCount: 6 },
+        { customerName: '6', customerPhone: '', visitsCount: 5 },
+      ],
+      '',
+      5,
+    );
+    expect(topEmpty).toHaveLength(5);
+  });
+});
