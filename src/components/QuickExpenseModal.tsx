@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { Receipt, UserCheck, Wallet, X } from 'lucide-react';
 import { db } from '../db/database';
@@ -20,6 +21,7 @@ const PRESET_CATEGORIES: Array<{
   { label: 'خامات حلاقة', defaultType: 'drawer_expense' },
   { label: 'شحن كهرباء', defaultType: 'drawer_expense' },
   { label: 'سلفة صنايعي', defaultType: 'barber_advance' },
+  { label: 'سلفة مسؤول الصالة', defaultType: 'cashier_advance' },
   { label: 'صيانة / أخرى', defaultType: 'drawer_expense' },
 ];
 
@@ -31,6 +33,11 @@ export function QuickExpenseModal({
     () => db.barbers.filter((b) => b.isActive).toArray(),
     [],
   );
+  const cashierNameSetting = useLiveQuery(
+    () => db.settings.get('cashierName'),
+    [],
+  );
+  const cashierName = String(cashierNameSetting?.value ?? 'يوسف');
 
   const [categoryLabel, setCategoryLabel] = useState('طلبات وبوفيه');
   const [sourceType, setSourceType] = useState<
@@ -42,13 +49,23 @@ export function QuickExpenseModal({
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  const isAdvance = sourceType === 'barber_advance';
+  const isBarberAdvance = sourceType === 'barber_advance';
+  const isCashierAdvance = sourceType === 'cashier_advance';
 
   const handleSelectPreset = (preset: (typeof PRESET_CATEGORIES)[number]) => {
-    setCategoryLabel(preset.label);
+    const resolvedLabel =
+      preset.defaultType === 'cashier_advance'
+        ? `سلفة ${cashierName}`
+        : preset.label;
+    setCategoryLabel(resolvedLabel);
     if (preset.defaultType === 'barber_advance') {
       setSourceType('barber_advance');
-    } else if (sourceType === 'barber_advance') {
+    } else if (preset.defaultType === 'cashier_advance') {
+      setSourceType('cashier_advance');
+    } else if (
+      sourceType === 'barber_advance' ||
+      sourceType === 'cashier_advance'
+    ) {
       setSourceType('drawer_expense');
     }
   };
@@ -63,14 +80,16 @@ export function QuickExpenseModal({
       const selectedBarber = barbers?.find((b) => String(b.id) === barberId);
       const finalNote = customNote.trim()
         ? `${categoryLabel} - ${customNote.trim()}`
-        : isAdvance && selectedBarber
+        : isBarberAdvance && selectedBarber
           ? `سلفة: ${selectedBarber.name}`
-          : categoryLabel;
+          : isCashierAdvance
+            ? `سلفة ${cashierName} (كاشير)`
+            : categoryLabel;
 
       await recordExpenseOrAdvance({
         type: sourceType,
         amount: numericAmount,
-        barberId: isAdvance ? Number(barberId) : null,
+        barberId: isBarberAdvance ? Number(barberId) : null,
         note: finalNote,
       });
 
@@ -83,9 +102,9 @@ export function QuickExpenseModal({
     }
   };
 
-  return (
+  const modal = (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+      className="fixed inset-0 z-[100] flex items-end justify-center bg-black/70 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={onClose}
     >
       <div
@@ -117,7 +136,11 @@ export function QuickExpenseModal({
           {/* Preset Categories */}
           <div className="flex flex-wrap gap-2">
             {PRESET_CATEGORIES.map((preset) => {
-              const active = categoryLabel === preset.label;
+              const displayLabel =
+                preset.defaultType === 'cashier_advance'
+                  ? `سلفة ${cashierName}`
+                  : preset.label;
+              const active = categoryLabel === displayLabel;
               return (
                 <button
                   key={preset.label}
@@ -129,7 +152,7 @@ export function QuickExpenseModal({
                       : 'border-border bg-elevated text-primary hover:border-brand-orange/50'
                   }`}
                 >
-                  {preset.label}
+                  {displayLabel}
                 </button>
               );
             })}
@@ -173,8 +196,12 @@ export function QuickExpenseModal({
             </div>
           </div>
 
-          {/* Source Toggle (unless barber advance) */}
-          {!isAdvance ? (
+          {/* Source Toggle (unless barber/cashier advance) */}
+          {isCashierAdvance ? (
+            <div className="rounded-xl border border-brand-gold/40 bg-brand-gold/10 px-3.5 py-2.5 text-xs font-bold text-primary">
+              تُخصم من عهدة الدرج كـ سلفة من راتب {cashierName} الشهري.
+            </div>
+          ) : !isBarberAdvance ? (
             <div className="grid grid-cols-2 gap-2.5">
               <button
                 type="button"
@@ -249,4 +276,8 @@ export function QuickExpenseModal({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined'
+    ? createPortal(modal, document.body)
+    : modal;
 }

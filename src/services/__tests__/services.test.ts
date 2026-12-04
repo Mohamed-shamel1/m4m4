@@ -2,7 +2,13 @@ import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { M4m4Database } from '../../db/database';
 import { seedDatabaseIfEmpty } from '../../db/seed';
-import { adjustCatalogStock } from '../adminService';
+import {
+  adjustCatalogStock,
+  deleteBarber,
+  deleteCatalogItem,
+  deleteDevice,
+  saveDetailedShopSettings,
+} from '../adminService';
 import {
   buildBackupPayload,
   generateOrdersCSV,
@@ -15,28 +21,42 @@ import {
 } from '../customerLedgerService';
 import { recordExpenseOrAdvance } from '../expenseService';
 import {
+  buildQueuePingWhatsAppUrl,
   buildWhatsAppShareUrl,
+  formatMonthlyWhatsAppReport,
   formatWhatsAppPhone,
   formatWhatsAppReport,
   getDailyReport,
   getLocalDateString,
+  getLocalMonthString,
+  getMonthlyReport,
   setDailyOpeningFloat,
   settleBarberAccount,
 } from '../shiftClosingService';
 import {
   addItemToTab,
   assignBarberFromQueue,
+  attachDeviceToTab,
+  bookBarberQueueReservation,
   calculateLivePsCost,
   calculateMagicRounding,
   calculateSegmentBreakdowns,
+  cancelQueueReservation,
   checkoutTab,
   createWalkInCashOrder,
   formatDurationHMS,
+  getAvailableDrinkStock,
+  getReservedStockMap,
   getTargetDurationStatus,
+  getWaitMinutes,
+  moveTabToBarberChair,
+  openBarberChairTab,
+  openTabWithItem,
   startPsSession,
   switchPlayMode,
   togglePauseSession,
   transferDevice,
+  updateTabCustomerName,
   updateTabItemQty,
   voidActiveTab,
 } from '../timerBillingService';
@@ -57,8 +77,12 @@ describe('Phase 1 DB & Business Logic Services', () => {
   it('seeds initial master data idempotently', async () => {
     expect(await testDb.devices.count()).toBe(4);
     expect(await testDb.barbers.count()).toBe(2);
+    expect((await testDb.barbers.toArray()).map((b) => b.name)).toEqual([
+      'ضاحي',
+      'مشمش',
+    ]);
     expect(await testDb.catalog.count()).toBe(7);
-    expect(await testDb.settings.count()).toBe(4);
+    expect(await testDb.settings.count()).toBe(9);
 
     // Calling seed again should not duplicate records
     await seedDatabaseIfEmpty(testDb);
@@ -402,6 +426,7 @@ describe('Phase 1 DB & Business Logic Services', () => {
       },
     ]);
 
+    await testDb.settings.put({ key: 'monthlyFixedCosts', value: 6000 });
     await setDailyOpeningFloat(today, 100, testDb);
 
     const report = await getDailyReport(today, testDb);
@@ -640,5 +665,476 @@ describe('Phase 1 DB & Business Logic Services', () => {
       5,
     );
     expect(topEmpty).toHaveLength(5);
+  });
+
+  it('books, notifies, seats, and cancels walk-in barber queue reservations without a PS device', async () => {
+    const barbers = await testDb.barbers.toArray();
+    const barber = barbers[0];
+    const haircut = (await testDb.catalog.toArray()).find(
+      (c) => c.category === 'barber',
+    )!;
+
+    const reservation = await bookBarberQueueReservation(
+      {
+        customerName: 'كريم خالد',
+        customerPhone: '01012345678',
+        preferredBarberId: barber.id!,
+        preferredBarberName: barber.name,
+        queueNote: 'مشوار وراجع',
+      },
+      testDb,
+    );
+
+    expect(reservation.deviceId).toBeNull();
+    expect(reservation.inBarberQueue).toBe(true);
+    expect(reservation.preferredBarberId).toBe(barber.id);
+    expect(getWaitMinutes(reservation.queueAddedAt, reservation.queueAddedAt! + 12 * 60_000)).toBe(12);
+
+    const pingUrl = buildQueuePingWhatsAppUrl(
+      reservation.customerName,
+      reservation.customerPhone,
+    );
+    expect(pingUrl).toContain('https://wa.me/201012345678?text=');
+
+    // Move customer to barber chair -> clears queue flag & adds barber service while staying open for checkout
+    const seated = await assignBarberFromQueue(
+      reservation.id!,
+      haircut,
+      barber,
+      testDb,
+    );
+    expect(seated.inBarberQueue).toBe(false);
+    expect(seated.items).toHaveLength(1);
+
+    // Standalone empty reservation can be cancelled & deleted cleanly
+    const noShow = await bookBarberQueueReservation(
+      { customerName: 'عميل اعتذر' },
+      testDb,
+    );
+    const cancelRes = await cancelQueueReservation(noShow.id!, testDb);
+    expect(cancelRes.deletedTab).toBe(true);
+    expect(await testDb.active_tabs.get(noShow.id!)).toBeUndefined();
+  });
+
+  it('computes detailed fixed costs, cashier advances, and 50/50 partner shares', async () => {
+    const saved = await saveDetailedShopSettings(
+      {
+        fixedRent: 12000,
+        fixedUtilities: 2500,
+        fixedInternet: 500,
+        cashierSalary: 4000,
+        cashierName: 'يوسف',
+        shopName: 'm4m4',
+        shopPhone: '01149711453',
+      },
+      testDb,
+    );
+    expect(saved.monthlyFixedCosts).toBe(19000);
+
+    await recordExpenseOrAdvance(
+      { type: 'cashier_advance', amount: 200, note: 'سلفة يوسف' },
+      testDb,
+    );
+
+    const report = await getDailyReport(getLocalDateString(), testDb);
+    expect(report.cashierName).toBe('يوسف');
+    expect(report.cashierAdvancesTotal).toBe(200);
+    expect(report.actualCashDrawer).toBe(-200);
+    expect(report.dailyFixedCostTarget).toBeCloseTo(633.33, 2);
+    // Cashier advance must NOT double-count against trueNetProfit
+    expect(report.totalExpenses).toBe(0);
+    expect(report.partnerShareEach).toBe(
+      Math.round((report.trueNetProfit / 2) * 100) / 100,
+    );
+  });
+
+  it('deletes devices/barbers/catalog safely and builds monthly closing report', async () => {
+    const devices = await testDb.devices.toArray();
+    const barbers = await testDb.barbers.toArray();
+    const catalog = await testDb.catalog.toArray();
+
+    // Start a session on device 0 -> deleting it must fail while busy
+    const activeTab = await startPsSession(
+      {
+        deviceId: devices[0].id!,
+        mode: 'single',
+        hourlyRate: devices[0].singleRate,
+        targetDurationMin: null,
+        customerName: 'عميل',
+        customerPhone: '',
+        inBarberQueue: false,
+      },
+      testDb,
+    );
+    await expect(deleteDevice(devices[0].id!, testDb)).rejects.toThrow();
+
+    // Free device, barber, and catalog item delete cleanly
+    await deleteDevice(devices[1].id!, testDb);
+    expect(await testDb.devices.get(devices[1].id!)).toBeUndefined();
+
+    await deleteCatalogItem(catalog[0].id!, testDb);
+    expect(await testDb.catalog.get(catalog[0].id!)).toBeUndefined();
+
+    await deleteBarber(barbers[1].id!, testDb);
+    expect(await testDb.barbers.get(barbers[1].id!)).toBeUndefined();
+
+    // Close active tab & record cashier advance, then verify monthly report
+    await checkoutTab(activeTab.id!, 'cash', 1000, 0, testDb);
+    await recordExpenseOrAdvance(
+      { type: 'cashier_advance', amount: 500, note: 'سلفة يوسف' },
+      testDb,
+    );
+
+    const monthStr = getLocalMonthString();
+    const mReport = await getMonthlyReport(monthStr, testDb);
+    expect(mReport.ordersCount).toBe(1);
+    expect(mReport.activeDaysCount).toBe(1);
+    expect(mReport.totalRevenue).toBe(1000);
+    expect(mReport.cashierAdvancesTotal).toBe(500);
+    expect(mReport.cashierNetSalaryDue).toBe(3500); // 4000 - 500
+    expect(mReport.monthlyFixedCosts).toBe(19000);
+    expect(mReport.trueNetProfit).toBe(1000 - 19000);
+    expect(mReport.partnerShareEach).toBe(-9000);
+    expect(formatMonthlyWhatsAppReport(mReport)).toContain('تقفيلة الشهر');
+  });
+
+  it('handles full unified customer flow: PS -> Drink -> Move to Barber Chair -> Haircut -> Checkout', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const t0 = new Date('2026-12-04T15:00:00Z').getTime();
+    vi.setSystemTime(t0);
+
+    const devices = await testDb.devices.toArray();
+    const barbers = await testDb.barbers.toArray();
+    const catalog = await testDb.catalog.toArray();
+
+    const ps5 = devices[0]; // singleRate 50
+    const barber = barbers[0]; // ضاحي
+    const pepsi = catalog.find((c) => c.name === 'بيبسي كانز')!; // 25
+    const haircut = catalog.find((c) => c.name === 'قص شعر')!; // 80
+
+    // 1. Customer starts PS5 #1
+    const tab = await startPsSession(
+      {
+        deviceId: ps5.id!,
+        mode: 'single',
+        hourlyRate: ps5.singleRate,
+        targetDurationMin: null,
+        customerName: 'حسن',
+        customerPhone: '01055556666',
+        inBarberQueue: false,
+      },
+      testDb,
+    );
+
+    // 2. After 30 min, drinks a Pepsi (25 EGP) on same tab
+    vi.setSystemTime(t0 + 30 * 60_000);
+    await addItemToTab(tab.id!, pepsi, undefined, testDb);
+
+    // 3. After 60 min total, moves to barber chair -> PS5 #1 becomes free and PS timer freezes at 50 EGP
+    vi.setSystemTime(t0 + 60 * 60_000);
+    const moved = await moveTabToBarberChair(tab.id!, testDb);
+    expect(moved.deviceId).toBeNull();
+    expect(moved.segments[0].endTime).toBe(t0 + 60 * 60_000);
+
+    // 4. Another player can immediately use PS5 #1
+    const nextPlayer = await startPsSession(
+      {
+        deviceId: ps5.id!,
+        mode: 'multi',
+        hourlyRate: ps5.multiRate,
+        targetDurationMin: null,
+        customerName: 'لاعب جديد',
+        customerPhone: '',
+        inBarberQueue: false,
+      },
+      testDb,
+    );
+    expect(nextPlayer.id).toBeDefined();
+
+    // 5. After 20 min on the barber chair, haircut is added & unified tab is checked out
+    vi.setSystemTime(t0 + 80 * 60_000);
+    await addItemToTab(tab.id!, haircut, barber, testDb);
+    const order = await checkoutTab(tab.id!, 'cash', 155, 0, testDb);
+    expect(order.psTotal).toBe(50); // Frozen at 60 min, NOT 80 min!
+    expect(order.drinksTotal).toBe(25);
+    expect(order.barberTotal).toBe(80);
+    expect(order.finalPaid).toBe(155);
+
+    // 6. Direct barber chair tab creation without PS device
+    const chairTab = await openBarberChairTab({ barber }, testDb);
+    expect(chairTab.deviceId).toBeNull();
+    expect(chairTab.inBarberQueue).toBe(false);
+    expect(chairTab.preferredBarberId).toBe(barber.id);
+    expect(chairTab.customerName).toContain(barber.name);
+  });
+
+  it('tracks pause time per segment across mode switches and adapts hourly rate on device transfer', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const t0 = new Date('2026-06-15T12:00:00').getTime();
+      vi.setSystemTime(t0);
+
+      const devices = await testDb.devices.toArray();
+      const ps5 = devices.find((d) => d.singleRate === 50)!;
+      const ps4 = devices.find((d) => d.singleRate === 35)!;
+
+      // Start on PS5 Single (50/hr)
+      const tab = await startPsSession(
+        {
+          deviceId: ps5.id!,
+          mode: 'single',
+          hourlyRate: ps5.singleRate,
+          targetDurationMin: null,
+          customerName: 'كريم',
+          customerPhone: '',
+          inBarberQueue: false,
+        },
+        testDb,
+      );
+
+      // Play 15 min, pause 15 min, resume, play 15 min (30 min active Single = 25 EGP)
+      vi.setSystemTime(t0 + 15 * 60_000);
+      await togglePauseSession(tab.id!, testDb);
+      vi.setSystemTime(t0 + 30 * 60_000);
+      await togglePauseSession(tab.id!, testDb);
+      vi.setSystemTime(t0 + 45 * 60_000);
+
+      // Switch to Multi (70/hr) -> settles segment 0 pausedMs = 15 min
+      const switched = await switchPlayMode(
+        tab.id!,
+        'multi',
+        ps5.multiRate,
+        testDb,
+      );
+      expect(switched.segments).toHaveLength(2);
+      expect(switched.segments[0].pausedMs).toBe(15 * 60_000);
+
+      // Play 60 min Multi on PS5 (70 EGP -> cumulative 25 + 70 = 95 EGP)
+      vi.setSystemTime(t0 + 105 * 60_000);
+      const midTab = (await testDb.active_tabs.get(tab.id!))!;
+      expect(calculateLivePsCost(midTab, t0 + 105 * 60_000).rawCost).toBe(95);
+
+      // Transfer from PS5 Multi (70/hr) to PS4 Multi (50/hr) -> new segment uses PS4 multiRate (50)
+      const transferred = await transferDevice(tab.id!, ps4.id!, testDb);
+      expect(transferred.deviceId).toBe(ps4.id);
+      expect(transferred.segments).toHaveLength(3);
+      expect(transferred.segments[2].mode).toBe('multi');
+      expect(transferred.segments[2].hourlyRate).toBe(ps4.multiRate);
+
+      // Play 30 min on PS4 Multi (50/hr -> +25 EGP => 120 EGP total)
+      const endTs = t0 + 135 * 60_000;
+      const finalTab = (await testDb.active_tabs.get(tab.id!))!;
+      expect(calculateLivePsCost(finalTab, endTs).rawCost).toBe(120);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('prevents overselling drink stock across multiple open tabs and walk-in cash orders', async () => {
+    const devices = await testDb.devices.toArray();
+    const drinks = await testDb.catalog
+      .filter((c) => c.category === 'drink' && c.stockCount !== null)
+      .toArray();
+    const drink = drinks[0];
+    await adjustCatalogStock(drink.id!, 3 - (drink.stockCount ?? 0), testDb);
+    const stockedDrink = (await testDb.catalog.get(drink.id!))!;
+
+    const tabA = await startPsSession(
+      {
+        deviceId: devices[0].id!,
+        mode: 'single',
+        hourlyRate: devices[0].singleRate,
+        targetDurationMin: null,
+        customerName: 'عميل ١',
+        customerPhone: '',
+        inBarberQueue: false,
+      },
+      testDb,
+    );
+    const tabB = await startPsSession(
+      {
+        deviceId: devices[1].id!,
+        mode: 'single',
+        hourlyRate: devices[1].singleRate,
+        targetDurationMin: null,
+        customerName: 'عميل ٢',
+        customerPhone: '',
+        inBarberQueue: false,
+      },
+      testDb,
+    );
+
+    const updatedTabA = await addItemToTab(tabA.id!, stockedDrink, undefined, testDb);
+    await addItemToTab(tabA.id!, stockedDrink, undefined, testDb);
+    const updatedTabB = await addItemToTab(tabB.id!, stockedDrink, undefined, testDb);
+    const tabAItemId = updatedTabA.items[0].id;
+    const tabBItemId = updatedTabB.items[0].id;
+
+    // Check available stock helpers
+    const allTabs = await testDb.active_tabs.toArray();
+    const reservedMap = getReservedStockMap(allTabs);
+    expect(reservedMap.get(stockedDrink.id!)).toBe(3);
+    expect(getAvailableDrinkStock(stockedDrink, reservedMap)).toBe(0);
+
+    // Next add, qty bump (+1), or walk-in instant sale must reject
+    await expect(
+      addItemToTab(tabB.id!, stockedDrink, undefined, testDb),
+    ).rejects.toThrow();
+    await expect(
+      updateTabItemQty(tabB.id!, tabBItemId, 1, testDb),
+    ).rejects.toThrow();
+    await expect(
+      createWalkInCashOrder(
+        { catalogItem: stockedDrink, qty: 1, paymentMethod: 'cash' },
+        testDb,
+      ),
+    ).rejects.toThrow();
+
+    // Free 1 unit (-1) from Tab A -> walk-in instant sale of 1 succeeds
+    await updateTabItemQty(tabA.id!, tabAItemId, -1, testDb);
+    await createWalkInCashOrder(
+      { catalogItem: stockedDrink, qty: 1, paymentMethod: 'cash' },
+      testDb,
+    );
+    const updatedCatalogDrink = (await testDb.catalog.get(stockedDrink.id!))!;
+    expect(updatedCatalogDrink.stockCount).toBe(2); // 1 reserved in Tab A, 1 reserved in Tab B
+  });
+
+  it('includes roundingDiffTotal in daily and monthly WhatsApp reports when non-zero', async () => {
+    const barbers = await testDb.barbers.toArray();
+    const catalog = await testDb.catalog.toArray();
+    const haircut = catalog.find((c) => c.category === 'barber')!;
+
+    const chairTab = await openBarberChairTab({ barber: barbers[0] }, testDb);
+    await addItemToTab(chairTab.id!, haircut, barbers[0], testDb);
+    await checkoutTab(chairTab.id!, 'cash', haircut.price - 3, -3, testDb);
+
+    const today = getLocalDateString();
+    const month = getLocalMonthString();
+    const daily = await getDailyReport(today, testDb);
+    const monthly = await getMonthlyReport(month, testDb);
+
+    expect(daily.roundingDiffTotal).toBe(-3);
+    expect(monthly.roundingDiffTotal).toBe(-3);
+    expect(formatWhatsAppReport(daily)).toContain('فرق جبر الكسر: -3 ج.م');
+    expect(formatMonthlyWhatsAppReport(monthly)).toContain(
+      'فرق جبر الكسر: -3 ج.م',
+    );
+  });
+
+  it('opens a general unclosed tab with an item, renames it, starts PS, adds haircut, and checks out', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const t0 = new Date('2026-06-16T15:00:00').getTime();
+      vi.setSystemTime(t0);
+
+      const barbers = await testDb.barbers.toArray();
+      const barber = barbers[0];
+      const devices = await testDb.devices.toArray();
+      const ps5 = devices.find((d) => d.singleRate === 50)!;
+      const catalog = await testDb.catalog.toArray();
+      const pepsi = catalog.find((c) => c.category === 'drink' && c.price === 25)!;
+      const haircut = catalog.find(
+        (c) => c.category === 'barber' && c.price === 80,
+      )!;
+
+      // 1. Customer takes a Pepsi and wants an open unclosed tab
+      const tab = await openTabWithItem({ catalogItem: pepsi }, testDb);
+      expect(tab.deviceId).toBeNull();
+      expect(tab.items).toHaveLength(1);
+
+      // 2. Rename open tab with customer's name
+      const renamed = await updateTabCustomerName(tab.id!, 'طارق', testDb);
+      expect(renamed.customerName).toBe('طارق');
+
+      // 3. Customer decides to play PS5 Single for 60 min on the same open tab
+      await attachDeviceToTab(tab.id!, ps5.id!, 'single', testDb);
+      vi.setSystemTime(t0 + 60 * 60_000);
+
+      // 4. Adds haircut and closes unified tab
+      await addItemToTab(tab.id!, haircut, barber, testDb);
+      const order = await checkoutTab(tab.id!, 'cash', 155, 0, testDb);
+      expect(order.customerName).toBe('طارق');
+      expect(order.drinksTotal).toBe(25);
+      expect(order.psTotal).toBe(50);
+      expect(order.barberTotal).toBe(80);
+      expect(order.finalPaid).toBe(155);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('computes detailed daily inventory breakdown for haircuts, drinks sold, remaining stock, and PS minutes', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const t0 = new Date('2026-06-17T14:00:00').getTime();
+      vi.setSystemTime(t0);
+
+      const barbers = await testDb.barbers.toArray();
+      const dahi = barbers[0];
+      const devices = await testDb.devices.toArray();
+      const ps5 = devices.find((d) => d.singleRate === 50)!;
+      const catalog = await testDb.catalog.toArray();
+      const haircut = catalog.find(
+        (c) => c.category === 'barber' && c.name === 'قص شعر',
+      )!;
+      const beard = catalog.find(
+        (c) => c.category === 'barber' && c.name === 'تدريج دقن',
+      )!;
+      const pepsi = catalog.find(
+        (c) => c.category === 'drink' && c.name === 'بيبسي كانز',
+      )!;
+
+      // 1 closed PS + drink + haircut tab
+      const tab = await startPsSession(
+        {
+          deviceId: ps5.id!,
+          mode: 'single',
+          hourlyRate: ps5.singleRate,
+          targetDurationMin: null,
+          customerName: 'سيف',
+          customerPhone: '',
+          inBarberQueue: false,
+        },
+        testDb,
+      );
+      vi.setSystemTime(t0 + 60 * 60_000);
+      await addItemToTab(tab.id!, pepsi, undefined, testDb);
+      await addItemToTab(tab.id!, haircut, dahi, testDb);
+      await checkoutTab(tab.id!, 'cash', 155, 0, testDb);
+
+      // 1 walk-in beard trim
+      await createWalkInCashOrder(
+        { catalogItem: beard, barber: dahi, qty: 1, paymentMethod: 'cash' },
+        testDb,
+      );
+
+      // 1 open tab holding 1 reserved Pepsi (not checked out yet)
+      const freshPepsi = (await testDb.catalog.get(pepsi.id!))!;
+      await openTabWithItem({ catalogItem: freshPepsi }, testDb);
+
+      const daily = await getDailyReport(getLocalDateString(t0 + 60 * 60_000), testDb);
+      expect(daily.barberServicesCount).toBe(2);
+      expect(daily.drinksSoldCount).toBe(1);
+      expect(daily.psSessionsCount).toBe(1);
+      expect(daily.psTotalMinutes).toBe(60);
+
+      expect(daily.barberBreakdown).toHaveLength(2);
+      expect(daily.barberBreakdown[0].qtySold).toBe(1);
+
+      const pepsiAudit = daily.drinksBreakdown.find(
+        (d) => d.catalogId === pepsi.id,
+      )!;
+      expect(pepsiAudit.qtySold).toBe(1);
+      expect(pepsiAudit.reservedInOpenTabs).toBe(1);
+      expect(pepsiAudit.remainingStock).toBe(22); // 24 initial - 1 sold - 1 open reserved
+
+      const wa = formatWhatsAppReport(daily);
+      expect(wa).toContain('إجمالي 2 حلاقة');
+      expect(wa).toContain('جرد الشغل والمشاريب');
+      expect(wa).toContain('باقي بالثلاجة: 22');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

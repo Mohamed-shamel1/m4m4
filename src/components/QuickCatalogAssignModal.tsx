@@ -1,8 +1,10 @@
 import { useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Banknote,
   Coffee,
   Gamepad2,
+  Receipt,
   Scissors,
   UserCheck,
   X,
@@ -12,6 +14,7 @@ import {
   addItemToTab,
   assignBarberFromQueue,
   createWalkInCashOrder,
+  openTabWithItem,
 } from '../services/timerBillingService';
 
 export type QuickAssignMode =
@@ -27,6 +30,7 @@ interface QuickCatalogAssignModalProps {
   devices: Device[];
   onClose: () => void;
   onSuccess: (message: string) => void;
+  onOpenNewTab?: (tabId: number) => void;
 }
 
 export function QuickCatalogAssignModal({
@@ -38,9 +42,17 @@ export function QuickCatalogAssignModal({
   devices,
   onClose,
   onSuccess,
+  onOpenNewTab,
 }: QuickCatalogAssignModalProps) {
+  const initialBarber =
+    mode.kind === 'queue' && mode.tab.preferredBarberId
+      ? (barbers.find((b) => b.id === mode.tab.preferredBarberId) ??
+        preselectedBarber ??
+        null)
+      : (preselectedBarber ?? (barbers.length === 1 ? barbers[0] : null));
+
   const [selectedBarber, setSelectedBarber] = useState<Barber | null>(
-    preselectedBarber ?? (barbers.length === 1 ? barbers[0] : null),
+    initialBarber,
   );
   const [selectedService, setSelectedService] = useState<CatalogItem | null>(
     mode.kind === 'catalog'
@@ -51,6 +63,7 @@ export function QuickCatalogAssignModal({
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [newTabCustomerName, setNewTabCustomerName] = useState('');
 
   const deviceMap = new Map(devices.map((d) => [d.id, d.name]));
 
@@ -117,9 +130,37 @@ export function QuickCatalogAssignModal({
     }
   };
 
-  return (
+  const handleOpenNewUnclosedTab = async () => {
+    if (!selectedService) return;
+    if (needsBarberStep && !selectedBarber) {
+      setError('اختر الحلاق أولاً');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const created = await openTabWithItem({
+        catalogItem: selectedService,
+        barber: selectedBarber ?? undefined,
+        customerName: newTabCustomerName.trim() || undefined,
+      });
+      onSuccess(
+        `تم فتح فاتورة مفتوحة (${created.customerName}) وإضافة ${selectedService.name}`,
+      );
+      onClose();
+      if (created.id !== undefined) {
+        onOpenNewTab?.(created.id);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر فتح فاتورة جديدة');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const modal = (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+      className="fixed inset-0 z-[100] flex items-end justify-center bg-black/70 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={onClose}
     >
       <div
@@ -258,37 +299,79 @@ export function QuickCatalogAssignModal({
                 </span>
               </button>
 
-              {/* Active PS Tabs */}
-              {activeTabs.length > 0 && (
+              {/* Open Brand-New Unclosed Tab ("فاتورة لسه متقفلتش") */}
+              <div className="space-y-2 rounded-2xl border border-brand-gold/45 bg-brand-gold/10 p-3">
+                <input
+                  type="text"
+                  value={newTabCustomerName}
+                  onChange={(e) => setNewTabCustomerName(e.target.value)}
+                  placeholder="اسم الزبون لفتح الفاتورة (اختياري — مثلاً: أحمد)"
+                  className="w-full rounded-xl border border-border bg-surface px-3 py-2 text-xs font-bold text-primary placeholder:text-muted focus:border-brand-gold focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={busy || (needsBarberStep && !selectedBarber)}
+                  onClick={handleOpenNewUnclosedTab}
+                  className="flex w-full items-center justify-between rounded-xl bg-brand-gold px-4 py-2.5 text-right text-[#121214] transition hover:opacity-95 disabled:opacity-50"
+                >
+                  <span className="flex items-center gap-2">
+                    <Receipt className="h-4 w-4" />
+                    <span>
+                      <span className="block text-xs font-extrabold sm:text-sm">
+                        افتح فاتورة جديدة (لسه متقفلتش)
+                      </span>
+                      <span className="block text-[10.5px] font-bold opacity-80">
+                        لو هيكمل مشاريب أو حلاقة أو PS ويحاسب في الآخر
+                      </span>
+                    </span>
+                  </span>
+                  <span className="font-mono tabular-nums text-sm font-extrabold">
+                    +{mode.item.price} ج.م
+                  </span>
+                </button>
+              </div>
+
+              {/* Active PS & Seated Barber Chair Tabs */}
+              {activeTabs.filter(
+                (t) => t.deviceId !== null || !t.inBarberQueue,
+              ).length > 0 && (
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  {activeTabs.map((tab) => {
-                    const devName =
-                      tab.deviceId !== null ? deviceMap.get(tab.deviceId) : null;
-                    return (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        disabled={busy || (needsBarberStep && !selectedBarber)}
-                        onClick={() => handleAssignToTab(tab)}
-                        className="flex items-center justify-between rounded-xl border border-border bg-elevated px-3.5 py-3 text-right transition hover:border-brand-orange disabled:opacity-50"
-                      >
-                        <div className="flex items-center gap-2">
-                          <Gamepad2 className="h-4 w-4 text-brand-orange" />
-                          <div>
-                            <div className="text-xs font-extrabold text-primary">
-                              {devName || 'فاتورة مفتوحة'}
-                            </div>
-                            <div className="text-[11px] text-muted">
-                              {tab.customerName}
+                  {activeTabs
+                    .filter((t) => t.deviceId !== null || !t.inBarberQueue)
+                    .map((tab) => {
+                      const devName =
+                        tab.deviceId !== null
+                          ? deviceMap.get(tab.deviceId)
+                          : null;
+                      return (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          disabled={busy || (needsBarberStep && !selectedBarber)}
+                          onClick={() => handleAssignToTab(tab)}
+                          className="flex items-center justify-between rounded-xl border border-border bg-elevated px-3.5 py-3 text-right transition hover:border-brand-orange disabled:opacity-50"
+                        >
+                          <div className="flex items-center gap-2">
+                            {devName ? (
+                              <Gamepad2 className="h-4 w-4 text-brand-orange" />
+                            ) : (
+                              <Scissors className="h-4 w-4 text-brand-gold" />
+                            )}
+                            <div>
+                              <div className="text-xs font-extrabold text-primary">
+                                {devName || 'كرسي الحلاقة'}
+                              </div>
+                              <div className="text-[11px] text-muted">
+                                {tab.customerName}
+                              </div>
                             </div>
                           </div>
-                        </div>
-                        <span className="text-xs font-bold text-brand-orange">
-                          + إضافة
-                        </span>
-                      </button>
-                    );
-                  })}
+                          <span className="text-xs font-bold text-brand-orange">
+                            + إضافة
+                          </span>
+                        </button>
+                      );
+                    })}
                 </div>
               )}
             </div>
@@ -303,4 +386,8 @@ export function QuickCatalogAssignModal({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined'
+    ? createPortal(modal, document.body)
+    : modal;
 }

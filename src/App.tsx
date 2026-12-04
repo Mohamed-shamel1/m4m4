@@ -28,11 +28,11 @@ function AppShell() {
   }, []);
 
   return (
-    <div className="flex min-h-screen flex-col bg-bg text-primary">
+    <div className="flex min-h-screen flex-col overflow-x-hidden bg-bg text-primary">
       <AppHeader />
       <AppNav activeTab={activeTab} onSelectTab={setActiveTab} />
 
-      <main className="mx-auto w-full max-w-[1440px] flex-1 px-3 py-4 sm:px-5 sm:py-6">
+      <main className="mx-auto w-full max-w-[1440px] flex-1 px-3 pt-3 pb-24 sm:px-5 sm:py-6 md:pb-8">
         {!dbReady ? (
           <div className="flex h-48 items-center justify-center rounded-2xl border border-border bg-surface text-sm font-semibold text-muted">
             جاري تجهيز قاعدة البيانات المحلية...

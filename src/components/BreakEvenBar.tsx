@@ -6,7 +6,7 @@ export function BreakEvenBar() {
   const report = useLiveQuery(() => getDailyReport(), []);
 
   const current = report?.netOperatingContribution ?? 0;
-  const target = report?.dailyFixedCostTarget ?? 200;
+  const target = report?.dailyFixedCostTarget ?? 633.33;
   const percent = report?.breakEvenPercent ?? 0;
   const isReached = report?.isBreakEvenReached ?? false;
 

@@ -18,3 +18,14 @@ yarn-debug.log*
 pnpm-debug.log*
 .vite/
 coverage/
+
+# Android / Capacitor build outputs & signing credentials
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+android/.idea/
+*.jks
+*.keystore
+android/keystore.properties
+keystore.properties

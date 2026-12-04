@@ -14,6 +14,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sliders,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import { useOwnerPin } from '../context/OwnerPinContext';
@@ -27,10 +28,14 @@ import type {
 } from '../db/types';
 import {
   adjustCatalogStock,
+  deleteBarber,
+  deleteCatalogItem,
+  deleteDevice,
   saveBarber,
   saveCatalogItem,
+  saveDetailedShopSettings,
   saveDevice,
-  updateShopSettings,
+  sumFixedCosts,
 } from '../services/adminService';
 import {
   exportDatabaseJSON,
@@ -49,6 +54,7 @@ export function AdminPage() {
 
   const [activeSection, setActiveSection] = useState<AdminTab>('devices');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Live data queries
@@ -90,23 +96,35 @@ export function AdminPage() {
   const [itemLowThreshold, setItemLowThreshold] = useState('6');
 
   // Settings form state
-  const [monthlyFixedCosts, setMonthlyFixedCosts] = useState('6000');
+  const [fixedRent, setFixedRent] = useState('12000');
+  const [fixedUtilities, setFixedUtilities] = useState('2500');
+  const [fixedInternet, setFixedInternet] = useState('500');
+  const [cashierSalary, setCashierSalary] = useState('4000');
+  const [cashierName, setCashierName] = useState('يوسف');
   const [shopName, setShopName] = useState('m4m4 Barber Shop & Relax Zone');
   const [shopPhone, setShopPhone] = useState('01149711453');
   const [newOwnerPin, setNewOwnerPin] = useState('');
 
   useEffect(() => {
     const map = new Map(settingsList.map((s) => [s.key, s.value]));
-    if (map.has('monthlyFixedCosts')) {
-      setMonthlyFixedCosts(String(map.get('monthlyFixedCosts')));
-    }
-    if (map.has('shopName')) {
-      setShopName(String(map.get('shopName')));
-    }
-    if (map.has('shopPhone')) {
-      setShopPhone(String(map.get('shopPhone')));
-    }
+    if (map.has('fixedRent')) setFixedRent(String(map.get('fixedRent')));
+    if (map.has('fixedUtilities'))
+      setFixedUtilities(String(map.get('fixedUtilities')));
+    if (map.has('fixedInternet'))
+      setFixedInternet(String(map.get('fixedInternet')));
+    if (map.has('cashierSalary'))
+      setCashierSalary(String(map.get('cashierSalary')));
+    if (map.has('cashierName')) setCashierName(String(map.get('cashierName')));
+    if (map.has('shopName')) setShopName(String(map.get('shopName')));
+    if (map.has('shopPhone')) setShopPhone(String(map.get('shopPhone')));
   }, [settingsList]);
+
+  const fixedSummary = sumFixedCosts(
+    Number(fixedRent || 0),
+    Number(fixedUtilities || 0),
+    Number(fixedInternet || 0),
+    Number(cashierSalary || 0),
+  );
 
   const notify = (msg: string) => {
     setStatusMsg(msg);
@@ -284,16 +302,20 @@ export function AdminPage() {
   const handleSaveSettings = async (e: FormEvent) => {
     e.preventDefault();
     try {
-      await updateShopSettings({
-        monthlyFixedCosts: Number(monthlyFixedCosts || 0),
-        shopName: shopName.trim(),
-        shopPhone: shopPhone.trim(),
+      await saveDetailedShopSettings({
+        fixedRent: Number(fixedRent || 0),
+        fixedUtilities: Number(fixedUtilities || 0),
+        fixedInternet: Number(fixedInternet || 0),
+        cashierSalary: Number(cashierSalary || 0),
+        cashierName,
+        shopName,
+        shopPhone,
       });
       if (newOwnerPin.trim()) {
         await updateOwnerPin(newOwnerPin);
         setNewOwnerPin('');
       }
-      notify('تم حفظ إعدادات المحل بنجاح');
+      notify('تم حفظ المصاريف الثابتة وإعدادات المحل بنجاح');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'تعذر حفظ الإعدادات');
     }
@@ -353,7 +375,7 @@ export function AdminPage() {
       )}
 
       {/* 5 Section Tabs */}
-      <div className="flex gap-2 overflow-x-auto pb-1">
+      <div className="no-scrollbar flex gap-2 overflow-x-auto pb-1">
         {ADMIN_TABS.map((tab) => {
           const Icon = tab.icon;
           const active = activeSection === tab.key;
@@ -458,7 +480,7 @@ export function AdminPage() {
                     سنجل: {dev.singleRate} ج.م/س • مالتي: {dev.multiRate} ج.م/س
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex w-full flex-wrap items-center justify-end gap-2 border-t border-border/50 pt-2.5 sm:w-auto sm:border-t-0 sm:pt-0">
                   <button
                     type="button"
                     onClick={() => {
@@ -484,6 +506,44 @@ export function AdminPage() {
                   >
                     {dev.isActive ? 'مفعل' : 'معطل'}
                   </button>
+                  {dev.id !== undefined && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const key = `device:${dev.id}`;
+                        if (confirmDeleteKey !== key) {
+                          setConfirmDeleteKey(key);
+                          return;
+                        }
+                        try {
+                          await deleteDevice(dev.id!);
+                          setConfirmDeleteKey(null);
+                          if (editingDevice?.id === dev.id) {
+                            setEditingDevice(null);
+                            setDevName('');
+                          }
+                          notify(`تم حذف الجهاز "${dev.name}" نهائياً`);
+                        } catch (err) {
+                          notify(
+                            err instanceof Error ? err.message : 'تعذر حذف الجهاز',
+                          );
+                          setConfirmDeleteKey(null);
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-extrabold transition ${
+                        confirmDeleteKey === `device:${dev.id}`
+                          ? 'border-status-danger bg-status-danger text-white'
+                          : 'border-status-danger/40 bg-status-danger/10 text-status-danger hover:bg-status-danger/20'
+                      }`}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>
+                        {confirmDeleteKey === `device:${dev.id}`
+                          ? 'تأكيد الحذف؟'
+                          : 'حذف'}
+                      </span>
+                    </button>
+                  )}
                 </div>
               </div>
             ))}
@@ -576,7 +636,7 @@ export function AdminPage() {
                         : `إيجار كرسي ${barber.payValue} ج.م`}
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex w-full flex-wrap items-center justify-end gap-2 border-t border-border/50 pt-2.5 sm:w-auto sm:border-t-0 sm:pt-0">
                   <button
                     type="button"
                     onClick={() => {
@@ -602,6 +662,37 @@ export function AdminPage() {
                   >
                     {barber.isActive ? 'نشط' : 'موقوف'}
                   </button>
+                  {barber.id !== undefined && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const key = `barber:${barber.id}`;
+                        if (confirmDeleteKey !== key) {
+                          setConfirmDeleteKey(key);
+                          return;
+                        }
+                        await deleteBarber(barber.id!);
+                        setConfirmDeleteKey(null);
+                        if (editingBarber?.id === barber.id) {
+                          setEditingBarber(null);
+                          setBarberName('');
+                        }
+                        notify(`تم حذف الحلاق "${barber.name}"`);
+                      }}
+                      className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-extrabold transition ${
+                        confirmDeleteKey === `barber:${barber.id}`
+                          ? 'border-status-danger bg-status-danger text-white'
+                          : 'border-status-danger/40 bg-status-danger/10 text-status-danger hover:bg-status-danger/20'
+                      }`}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>
+                        {confirmDeleteKey === `barber:${barber.id}`
+                          ? 'تأكيد الحذف؟'
+                          : 'حذف'}
+                      </span>
+                    </button>
+                  )}
                 </div>
               </div>
             ))}
@@ -798,6 +889,56 @@ export function AdminPage() {
                     >
                       تعديل
                     </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void saveCatalogItem({
+                          ...item,
+                          isActive: !item.isActive,
+                        })
+                      }
+                      className={`rounded-xl px-3 py-1.5 text-xs font-extrabold ${
+                        item.isActive
+                          ? 'bg-status-success/15 text-status-success'
+                          : 'bg-status-danger/15 text-status-danger'
+                      }`}
+                    >
+                      {item.isActive ? 'متاح' : 'مخفي'}
+                    </button>
+
+                    {item.id !== undefined && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const key = `catalog:${item.id}`;
+                          if (confirmDeleteKey !== key) {
+                            setConfirmDeleteKey(key);
+                            return;
+                          }
+                          await deleteCatalogItem(item.id!);
+                          setConfirmDeleteKey(null);
+                          if (editingItem?.id === item.id) {
+                            setEditingItem(null);
+                            setItemName('');
+                            setItemPrice('');
+                          }
+                          notify(`تم حذف "${item.name}" نهائياً`);
+                        }}
+                        className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-extrabold transition ${
+                          confirmDeleteKey === `catalog:${item.id}`
+                            ? 'border-status-danger bg-status-danger text-white'
+                            : 'border-status-danger/40 bg-status-danger/10 text-status-danger hover:bg-status-danger/20'
+                        }`}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>
+                          {confirmDeleteKey === `catalog:${item.id}`
+                            ? 'تأكيد الحذف؟'
+                            : 'حذف'}
+                        </span>
+                      </button>
+                    )}
                   </div>
                 </div>
               );
@@ -810,28 +951,88 @@ export function AdminPage() {
       {activeSection === 'settings' && (
         <form
           onSubmit={handleSaveSettings}
-          className="max-w-xl space-y-4 rounded-2xl border border-border bg-surface p-5"
+          className="max-w-2xl space-y-4 rounded-2xl border border-border bg-surface p-5"
         >
-          <div className="flex items-center gap-2 text-sm font-extrabold text-primary">
-            <Settings className="h-4 w-4 text-brand-orange" />
-            <span>المصاريف الثابتة وبيانات المحل</span>
-          </div>
-
-          <div>
-            <label className="mb-1 block text-xs font-bold text-muted">
-              إجمالي المصاريف الثابتة الشهرية (إيجار + كهرباء + نت) — يُقسم على 30 للتعادل اليومي
-            </label>
-            <input
-              type="number"
-              min={0}
-              required
-              value={monthlyFixedCosts}
-              onChange={(e) => setMonthlyFixedCosts(e.target.value)}
-              className="font-mono tabular-nums w-full rounded-xl border border-border bg-elevated px-3 py-2.5 text-base font-extrabold text-primary focus:border-brand-orange focus:outline-none"
-            />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-extrabold text-primary">
+              <Settings className="h-4 w-4 text-brand-orange" />
+              <span>تفصيل المصاريف الثابتة الشهرية وبيانات المحل</span>
+            </div>
+            <div className="font-mono tabular-nums rounded-xl border border-brand-gold/40 bg-brand-gold/10 px-3 py-1.5 text-xs font-extrabold text-brand-gold">
+              الإجمالي: {fixedSummary.monthlyTotal} ج.م/شهر ({fixedSummary.dailyTarget} ج.م/يوم)
+            </div>
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-bold text-muted">
+                إيجار المحل الشهري (ج.م)
+              </label>
+              <input
+                type="number"
+                min={0}
+                required
+                value={fixedRent}
+                onChange={(e) => setFixedRent(e.target.value)}
+                className="font-mono tabular-nums w-full rounded-xl border border-border bg-elevated px-3 py-2.5 text-base font-extrabold text-primary focus:border-brand-orange focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-bold text-muted">
+                كهرباء ومياه (تقديري شهرياً)
+              </label>
+              <input
+                type="number"
+                min={0}
+                required
+                value={fixedUtilities}
+                onChange={(e) => setFixedUtilities(e.target.value)}
+                className="font-mono tabular-nums w-full rounded-xl border border-border bg-elevated px-3 py-2.5 text-base font-extrabold text-primary focus:border-brand-orange focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-bold text-muted">
+                فاتورة الإنترنت الشهرية
+              </label>
+              <input
+                type="number"
+                min={0}
+                required
+                value={fixedInternet}
+                onChange={(e) => setFixedInternet(e.target.value)}
+                className="font-mono tabular-nums w-full rounded-xl border border-border bg-elevated px-3 py-2.5 text-base font-extrabold text-primary focus:border-brand-orange focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-bold text-muted">
+                راتب مسؤول الصالة ({cashierName || 'يوسف'}) الشهري
+              </label>
+              <input
+                type="number"
+                min={0}
+                required
+                value={cashierSalary}
+                onChange={(e) => setCashierSalary(e.target.value)}
+                className="font-mono tabular-nums w-full rounded-xl border border-border bg-elevated px-3 py-2.5 text-base font-extrabold text-primary focus:border-brand-orange focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div>
+              <label className="mb-1 block text-xs font-bold text-muted">
+                اسم مسؤول الصالة (الكاشير)
+              </label>
+              <input
+                type="text"
+                value={cashierName}
+                onChange={(e) => setCashierName(e.target.value)}
+                className="w-full rounded-xl border border-border bg-elevated px-3 py-2.5 text-sm font-bold text-primary"
+              />
+            </div>
             <div>
               <label className="mb-1 block text-xs font-bold text-muted">
                 اسم المكان

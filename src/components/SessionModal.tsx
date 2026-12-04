@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   AlertTriangle,
@@ -7,8 +8,10 @@ import {
   BookOpen,
   CheckCircle2,
   Coffee,
+  Gamepad2,
   Minus,
   Pause,
+  Pencil,
   Play,
   Plus,
   Scissors,
@@ -17,23 +20,37 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { ActiveTab, Device, PaymentMethod } from '../db/types';
+import { db } from '../db/database';
+import type {
+  ActiveTab,
+  Barber,
+  CatalogItem,
+  Device,
+  PaymentMethod,
+  PlayMode,
+} from '../db/types';
 import {
   filterCustomerSuggestions,
   getCustomerSuggestions,
 } from '../services/customerLedgerService';
 import {
+  addItemToTab,
+  attachDeviceToTab,
   calculateMagicRounding,
   calculateSegmentBreakdowns,
   calculateTabTotals,
   checkoutTab,
   formatDurationHMS,
+  getAvailableDrinkStock,
   getLineItemTotal,
+  getReservedStockMap,
+  moveTabToBarberChair,
   removeTabItem,
   switchPlayMode,
   toggleBarberQueue,
   togglePauseSession,
   transferDevice,
+  updateTabCustomerName,
   updateTabItemQty,
   voidActiveTab,
 } from '../services/timerBillingService';
@@ -67,6 +84,34 @@ export function SessionModal({
   const [creditPhone, setCreditPhone] = useState(tab.customerPhone || '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [showQuickAdd, setShowQuickAdd] = useState<boolean>(
+    tab.deviceId === null,
+  );
+  const [quickAddTab, setQuickAddTab] = useState<'barber' | 'drink'>('barber');
+  const [selectedBarberId, setSelectedBarberId] = useState<number | null>(
+    tab.preferredBarberId ?? null,
+  );
+  const [movedNotice, setMovedNotice] = useState(false);
+  const [isEditingName, setIsEditingName] = useState(false);
+  const [editedName, setEditedName] = useState(tab.customerName);
+  const [showAttachPs, setShowAttachPs] = useState(false);
+
+  const barbers =
+    useLiveQuery(
+      () => db.barbers.filter((b) => b.isActive).toArray(),
+      [],
+    ) ?? [];
+  const catalog =
+    useLiveQuery(
+      () => db.catalog.filter((c) => c.isActive).toArray(),
+      [],
+    ) ?? [];
+
+  const activeBarber: Barber | null =
+    barbers.find((b) => b.id === selectedBarberId) ?? barbers[0] ?? null;
+  const barberServices = catalog.filter((c) => c.category === 'barber');
+  const drinkItems = catalog.filter((c) => c.category === 'drink');
+  const reservedStockMap = getReservedStockMap(activeTabs);
 
   const suggestions = useLiveQuery(() => getCustomerSuggestions(), []) ?? [];
   const filteredCreditSuggestions = filterCustomerSuggestions(
@@ -143,6 +188,50 @@ export function SessionModal({
     });
   };
 
+  const handleMoveToBarberChair = () => {
+    void runAction(async () => {
+      await moveTabToBarberChair(tabId);
+      setMovedNotice(true);
+      setShowQuickAdd(true);
+      setQuickAddTab('barber');
+      onSuccess(
+        `تم إيقاف وقت الجهاز وإخلائه — اختار خدمة الحلاقة لـ ${tab.customerName}`,
+      );
+    });
+  };
+
+  const handleSaveName = () => {
+    void runAction(async () => {
+      const updated = await updateTabCustomerName(tabId, editedName);
+      setCreditName(updated.customerName);
+      setIsEditingName(false);
+    });
+  };
+
+  const handleAttachPs = (device: Device, mode: PlayMode) => {
+    if (device.id === undefined) return;
+    void runAction(async () => {
+      await attachDeviceToTab(tabId, device.id!, mode);
+      setShowAttachPs(false);
+      onSuccess(
+        `تم تشغيل ${device.name} (${mode === 'single' ? 'سنجل' : 'مالتي'}) على فاتورة ${tab.customerName}`,
+      );
+    });
+  };
+
+  const handleQuickAddItem = (item: CatalogItem) => {
+    void runAction(async () => {
+      if (item.category === 'barber' && !activeBarber) {
+        throw new Error('لا يوجد حلاق نشط');
+      }
+      await addItemToTab(
+        tabId,
+        item,
+        item.category === 'barber' ? activeBarber! : undefined,
+      );
+    });
+  };
+
   const handleVoid = () => {
     void runAction(async () => {
       const res = await voidActiveTab(tabId, voidReason);
@@ -184,9 +273,9 @@ export function SessionModal({
     });
   };
 
-  return (
+  const modal = (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+      className="fixed inset-0 z-[100] flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
       onClick={onClose}
     >
       <div
@@ -194,22 +283,72 @@ export function SessionModal({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-border px-5 py-4">
-          <div>
-            <div className="flex items-center gap-2">
-              <h3 className="font-num text-lg font-extrabold text-primary">
-                {currentDevice ? currentDevice.name : 'فاتورة مفتوحة'} —{' '}
-                {tab.customerName}
-              </h3>
-              {isPaused && (
-                <span className="rounded-full bg-status-warning/20 px-2.5 py-0.5 text-[11px] font-extrabold text-status-warning">
-                  متوقف مؤقتاً
-                </span>
-              )}
-            </div>
-            <p className="font-mono tabular-nums text-xs text-muted">
-              {formatDurationHMS(totals.ps.totalSeconds)} •{' '}
-              {totals.ps.totalMinutes} دقيقة لعب
+        <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-4">
+          <div className="min-w-0 flex-1">
+            {isEditingName ? (
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={editedName}
+                  onChange={(e) => setEditedName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleSaveName();
+                  }}
+                  placeholder="اسم الزبون..."
+                  autoFocus
+                  className="w-full max-w-[220px] rounded-xl border border-brand-gold bg-elevated px-3 py-1.5 text-sm font-bold text-primary focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={busy || !editedName.trim()}
+                  onClick={handleSaveName}
+                  className="rounded-xl bg-brand-gold px-3 py-1.5 text-xs font-extrabold text-[#121214] disabled:opacity-50"
+                >
+                  حفظ
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditedName(tab.customerName);
+                    setIsEditingName(false);
+                  }}
+                  className="rounded-xl border border-border bg-elevated px-2.5 py-1.5 text-xs font-bold text-muted"
+                >
+                  إلغاء
+                </button>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="font-num truncate text-lg font-extrabold text-primary">
+                  {currentDevice
+                    ? currentDevice.name
+                    : tab.preferredBarberName
+                      ? `كرسي ${tab.preferredBarberName}`
+                      : 'فاتورة مفتوحة'}{' '}
+                  — {tab.customerName}
+                </h3>
+                <button
+                  type="button"
+                  title="تعديل اسم الزبون / الفاتورة"
+                  onClick={() => {
+                    setEditedName(tab.customerName);
+                    setIsEditingName(true);
+                  }}
+                  className="rounded-lg border border-border bg-elevated p-1 text-muted transition hover:border-brand-gold hover:text-brand-gold"
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                </button>
+                {isPaused && (
+                  <span className="rounded-full bg-status-warning/20 px-2.5 py-0.5 text-[11px] font-extrabold text-status-warning">
+                    متوقف مؤقتاً
+                  </span>
+                )}
+              </div>
+            )}
+            <p className="font-mono tabular-nums mt-0.5 text-xs text-muted">
+              {currentDevice || totals.ps.totalSeconds > 0
+                ? `${formatDurationHMS(totals.ps.totalSeconds)} • ${totals.ps.totalMinutes} دقيقة لعب`
+                : `فاتورة لسه متقفلتش • ${tab.items.reduce((sum, i) => sum + i.qty, 0)} أصناف`}
             </p>
           </div>
           <button
@@ -236,8 +375,135 @@ export function SessionModal({
             </div>
           )}
 
+          {movedNotice && (
+            <div className="rounded-2xl border border-status-success/50 bg-status-success/15 px-4 py-2.5 text-xs font-extrabold text-status-success">
+              ✓ تم إيقاف عداد البلايستيشن وتفريغ الجهاز! ضيف خدمة الحلاقة من تحت أو اقفل النافذة لحد ما يخلص.
+            </div>
+          )}
+
+          {/* Quick-Add Toggle + Inline Barber & Drinks Picker */}
+          <div className="rounded-2xl border border-brand-orange/35 bg-elevated p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setShowQuickAdd((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-xs font-extrabold text-brand-orange"
+              >
+                <Plus className="h-4 w-4" />
+                <span>إضافة سريعة للفاتورة (حلاقة / مشاريب)</span>
+              </button>
+
+              {showQuickAdd && (
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setQuickAddTab('barber')}
+                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-extrabold ${
+                      quickAddTab === 'barber'
+                        ? 'bg-brand-orange text-white'
+                        : 'bg-surface text-muted'
+                    }`}
+                  >
+                    <Scissors className="h-3 w-3" />
+                    <span>حلاقة</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setQuickAddTab('drink')}
+                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-extrabold ${
+                      quickAddTab === 'drink'
+                        ? 'bg-brand-gold text-[#121214]'
+                        : 'bg-surface text-muted'
+                    }`}
+                  >
+                    <Coffee className="h-3 w-3" />
+                    <span>مشاريب</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {showQuickAdd && (
+              <div className="mt-3 space-y-2.5">
+                {quickAddTab === 'barber' ? (
+                  <>
+                    {barbers.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] font-bold text-muted">
+                          الحلاق:
+                        </span>
+                        {barbers.map((b) => (
+                          <button
+                            key={b.id}
+                            type="button"
+                            onClick={() => setSelectedBarberId(b.id ?? null)}
+                            className={`rounded-full border px-2.5 py-1 text-[11px] font-extrabold ${
+                              activeBarber?.id === b.id
+                                ? 'border-brand-orange bg-brand-orange text-white'
+                                : 'border-border bg-surface text-muted'
+                            }`}
+                          >
+                            {b.name}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                      {barberServices.map((svc) => (
+                        <button
+                          key={svc.id}
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleQuickAddItem(svc)}
+                          className="flex items-center justify-between rounded-xl border border-border bg-surface px-3 py-2.5 text-right transition hover:border-brand-orange active:scale-95"
+                        >
+                          <span className="text-xs font-extrabold text-primary">
+                            {svc.name}
+                          </span>
+                          <span className="font-mono tabular-nums text-xs font-extrabold text-brand-orange">
+                            +{svc.price}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                    {drinkItems.map((drink) => {
+                      const availableStock = getAvailableDrinkStock(
+                        drink,
+                        reservedStockMap,
+                      );
+                      const out = availableStock !== null && availableStock <= 0;
+                      return (
+                        <button
+                          key={drink.id}
+                          type="button"
+                          disabled={busy || out}
+                          onClick={() => handleQuickAddItem(drink)}
+                          className="flex items-center justify-between rounded-xl border border-border bg-surface px-3 py-2.5 text-right transition hover:border-brand-gold active:scale-95 disabled:opacity-40"
+                        >
+                          <span className="text-xs font-extrabold text-primary">
+                            {drink.name}
+                          </span>
+                          <span className="font-mono tabular-nums text-xs font-extrabold text-brand-gold">
+                            {out
+                              ? 'نفذت'
+                              : availableStock !== null
+                                ? `+${drink.price} (${availableStock})`
+                                : `+${drink.price}`}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
           {/* Session Command Center */}
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
             {currentDevice && currentMode && (
               <button
                 type="button"
@@ -252,33 +518,61 @@ export function SessionModal({
               </button>
             )}
 
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleTogglePause}
-              className={`flex flex-col items-center justify-center gap-1 rounded-2xl border p-2.5 text-xs font-bold transition ${
-                isPaused
-                  ? 'border-status-success/60 bg-status-success/15 text-status-success'
-                  : 'border-border bg-elevated text-primary hover:border-brand-gold'
-              }`}
-            >
-              {isPaused ? (
-                <Play className="h-4 w-4" />
-              ) : (
-                <Pause className="h-4 w-4 text-brand-gold" />
-              )}
-              <span>{isPaused ? 'استكمال' : 'إيقاف مؤقت'}</span>
-            </button>
+            {currentDevice && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleTogglePause}
+                className={`flex flex-col items-center justify-center gap-1 rounded-2xl border p-2.5 text-xs font-bold transition ${
+                  isPaused
+                    ? 'border-status-success/60 bg-status-success/15 text-status-success'
+                    : 'border-border bg-elevated text-primary hover:border-brand-gold'
+                }`}
+              >
+                {isPaused ? (
+                  <Play className="h-4 w-4" />
+                ) : (
+                  <Pause className="h-4 w-4 text-brand-gold" />
+                )}
+                <span>{isPaused ? 'استكمال' : 'إيقاف مؤقت'}</span>
+              </button>
+            )}
 
-            <button
-              type="button"
-              disabled={busy || freeDevices.length === 0}
-              onClick={() => setShowTransfer((v) => !v)}
-              className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-border bg-elevated p-2.5 text-xs font-bold text-primary transition hover:border-brand-orange disabled:opacity-40"
-            >
-              <ArrowRightLeft className="h-4 w-4 text-brand-gold" />
-              <span>نقل جهاز</span>
-            </button>
+            {currentDevice && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleMoveToBarberChair}
+                className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-brand-gold/50 bg-brand-gold/10 p-2.5 text-xs font-extrabold text-brand-gold transition hover:bg-brand-gold/20"
+              >
+                <Scissors className="h-4 w-4" />
+                <span>قام لكرسي الحلاقة</span>
+              </button>
+            )}
+
+            {currentDevice && (
+              <button
+                type="button"
+                disabled={busy || freeDevices.length === 0}
+                onClick={() => setShowTransfer((v) => !v)}
+                className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-border bg-elevated p-2.5 text-xs font-bold text-primary transition hover:border-brand-orange disabled:opacity-40"
+              >
+                <ArrowRightLeft className="h-4 w-4 text-brand-gold" />
+                <span>نقل جهاز</span>
+              </button>
+            )}
+
+            {!currentDevice && (
+              <button
+                type="button"
+                disabled={busy || freeDevices.length === 0}
+                onClick={() => setShowAttachPs((v) => !v)}
+                className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-brand-orange/45 bg-brand-orange/10 p-2.5 text-xs font-extrabold text-brand-orange transition hover:bg-brand-orange/20 disabled:opacity-40"
+              >
+                <Gamepad2 className="h-4 w-4" />
+                <span>شغّل بلايستيشن</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -298,7 +592,7 @@ export function SessionModal({
               type="button"
               disabled={busy}
               onClick={() => setShowVoidConfirm((v) => !v)}
-              className="col-span-2 flex flex-col items-center justify-center gap-1 rounded-2xl border border-status-danger/40 bg-status-danger/10 p-2.5 text-xs font-bold text-status-danger transition hover:bg-status-danger/20 sm:col-span-1"
+              className="flex flex-col items-center justify-center gap-1 rounded-2xl border border-status-danger/40 bg-status-danger/10 p-2.5 text-xs font-bold text-status-danger transition hover:bg-status-danger/20"
             >
               <Trash2 className="h-4 w-4" />
               <span>إلغاء الجلسة</span>
@@ -321,6 +615,45 @@ export function SessionModal({
                   >
                     {dev.name}
                   </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Attach Free PlayStation Device to Open Tab */}
+          {showAttachPs && !currentDevice && (
+            <div className="space-y-2 rounded-2xl border border-brand-orange/40 bg-elevated p-3">
+              <div className="text-xs font-bold text-brand-orange">
+                اختر الجهاز ونوع اللعب لبدء العداد على نفس الفاتورة:
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {freeDevices.map((dev) => (
+                  <div
+                    key={dev.id}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-border bg-surface px-3 py-2"
+                  >
+                    <span className="font-num text-xs font-extrabold text-primary">
+                      {dev.name}
+                    </span>
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleAttachPs(dev, 'single')}
+                        className="rounded-lg bg-brand-orange/15 px-2.5 py-1 text-[11px] font-extrabold text-brand-orange transition hover:bg-brand-orange hover:text-white"
+                      >
+                        سنجل
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleAttachPs(dev, 'multi')}
+                        className="rounded-lg bg-brand-gold/15 px-2.5 py-1 text-[11px] font-extrabold text-brand-gold transition hover:bg-brand-gold hover:text-[#121214]"
+                      >
+                        مالتي
+                      </button>
+                    </div>
+                  </div>
                 ))}
               </div>
             </div>
@@ -636,4 +969,8 @@ export function SessionModal({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined'
+    ? createPortal(modal, document.body)
+    : modal;
 }

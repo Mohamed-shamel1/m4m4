@@ -29,7 +29,9 @@ export async function recordExpenseOrAdvance(
     type: input.type,
     amount,
     barberId: input.type === 'barber_advance' ? (input.barberId ?? null) : null,
-    note: input.note.trim() || 'مصروف عام',
+    note:
+      input.note.trim() ||
+      (input.type === 'cashier_advance' ? 'سلفة مسؤول الصالة' : 'مصروف عام'),
     createdAt: Date.now(),
   };
 

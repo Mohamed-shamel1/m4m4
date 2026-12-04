@@ -9,8 +9,8 @@ export const DEFAULT_DEVICES: Omit<Device, 'id'>[] = [
 ];
 
 export const DEFAULT_BARBERS: Omit<Barber, 'id'>[] = [
-  { name: 'أحمد (الأسطى)', payModel: 'percent', payValue: 50, isActive: true },
-  { name: 'كريم', payModel: 'percent', payValue: 50, isActive: true },
+  { name: 'ضاحي', payModel: 'percent', payValue: 50, isActive: true },
+  { name: 'مشمش', payModel: 'percent', payValue: 50, isActive: true },
 ];
 
 export const DEFAULT_CATALOG: Omit<CatalogItem, 'id'>[] = [
@@ -75,7 +75,12 @@ export const DEFAULT_CATALOG: Omit<CatalogItem, 'id'>[] = [
 ];
 
 export const DEFAULT_SETTINGS: Setting[] = [
-  { key: 'monthlyFixedCosts', value: 6000 },
+  { key: 'fixedRent', value: 12000 },
+  { key: 'fixedUtilities', value: 2500 },
+  { key: 'fixedInternet', value: 500 },
+  { key: 'cashierSalary', value: 4000 },
+  { key: 'cashierName', value: 'يوسف' },
+  { key: 'monthlyFixedCosts', value: 19000 },
   { key: 'ownerPin', value: '1234' },
   { key: 'shopName', value: 'm4m4 Barber Shop & Relax Zone' },
   { key: 'shopPhone', value: '01149711453' },
@@ -97,10 +102,13 @@ export async function seedDatabaseIfEmpty(
   const runSeed = async () => {
     await database.transaction(
       'rw',
-      database.devices,
-      database.barbers,
-      database.catalog,
-      database.settings,
+      [
+        database.devices,
+        database.barbers,
+        database.catalog,
+        database.settings,
+        database.orders,
+      ],
       async () => {
         if ((await database.devices.count()) === 0) {
           await database.devices.bulkAdd(DEFAULT_DEVICES);
@@ -113,6 +121,32 @@ export async function seedDatabaseIfEmpty(
         }
         if ((await database.settings.count()) === 0) {
           await database.settings.bulkPut(DEFAULT_SETTINGS);
+        } else {
+          // One-time upgrade for fresh pre-order installs from sample defaults to m4m4 shop team & rent
+          const ordersCount = await database.orders.count();
+          const hasFixedRent = await database.settings.get('fixedRent');
+          if (ordersCount === 0 && !hasFixedRent) {
+            const existingBarbers = await database.barbers.toArray();
+            const isSampleBarbers =
+              existingBarbers.length === 2 &&
+              existingBarbers[0]?.name === 'أحمد (الأسطى)' &&
+              existingBarbers[1]?.name === 'كريم';
+            if (isSampleBarbers) {
+              await database.barbers.clear();
+              await database.barbers.bulkAdd(DEFAULT_BARBERS);
+            }
+            const oldFixed = await database.settings.get('monthlyFixedCosts');
+            if (!oldFixed || Number(oldFixed.value) === 6000) {
+              await database.settings.bulkPut([
+                { key: 'fixedRent', value: 12000 },
+                { key: 'fixedUtilities', value: 2500 },
+                { key: 'fixedInternet', value: 500 },
+                { key: 'cashierSalary', value: 4000 },
+                { key: 'cashierName', value: 'يوسف' },
+                { key: 'monthlyFixedCosts', value: 19000 },
+              ]);
+            }
+          }
         }
       },
     );

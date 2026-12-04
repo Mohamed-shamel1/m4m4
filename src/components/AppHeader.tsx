@@ -1,33 +1,38 @@
+import { useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { Coffee, Gamepad2, Lock, LockOpen, Phone, Scissors } from 'lucide-react';
+import {
+  Coffee,
+  Gamepad2,
+  HelpCircle,
+  Lock,
+  LockOpen,
+  Phone,
+  Scissors,
+} from 'lucide-react';
 import { db } from '../db/database';
 import { useOwnerPin } from '../context/OwnerPinContext';
+import { BrandLogo } from './BrandLogo';
 import { BreakEvenBar } from './BreakEvenBar';
+import { GuideTipsModal } from './GuideTipsModal';
 import { OfflineBadge } from './OfflineBadge';
 import { ThemeToggle } from './ThemeToggle';
 
 export function AppHeader() {
+  const [showGuide, setShowGuide] = useState(false);
   const { isUnlocked, lock } = useOwnerPin();
   const phoneSetting = useLiveQuery(() => db.settings.get('shopPhone'), []);
   const shopPhone = String(phoneSetting?.value ?? '01149711453');
 
   return (
-    <header className="sticky top-0 z-30 border-b border-border bg-surface/95 backdrop-blur-md">
-      <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2.5 px-3 py-2.5 sm:gap-3 sm:px-5 sm:py-3">
+    <header className="sticky top-0 z-40 border-b border-border bg-surface/95 backdrop-blur-md">
+      <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-2 px-3 py-2 sm:gap-3 sm:px-5 sm:py-3">
         {/* m4m4 Storefront / Banner Brand Identity */}
-        <div className="flex items-center gap-2.5 sm:gap-3">
-          <div className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border-2 border-primary/80 bg-[#121214] shadow-neon-orange sm:h-12 sm:w-12">
-            <span className="brand-gradient-text font-num text-sm font-extrabold italic tracking-tight sm:text-base">
-              m4m4
-            </span>
-            <span className="absolute -bottom-1 -left-1 flex h-4 w-4 items-center justify-center rounded-full bg-brand-orange text-[10px] text-white shadow">
-              <Scissors className="h-2.5 w-2.5" />
-            </span>
-          </div>
+        <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
+          <BrandLogo className="h-11 w-11 shrink-0 drop-shadow-[0_0_10px_rgba(255,94,26,0.35)] sm:h-12 sm:w-12" />
 
-          <div className="flex flex-col">
-            <div className="flex items-center gap-2">
-              <h1 className="font-num text-lg font-extrabold italic tracking-tight text-primary sm:text-xl">
+          <div className="flex min-w-0 flex-col">
+            <div className="flex items-center gap-1.5 sm:gap-2">
+              <h1 className="font-num text-base font-extrabold italic tracking-tight text-primary sm:text-xl">
                 <span className="brand-gradient-text">m4m4</span>{' '}
                 <span className="text-xs font-bold not-italic text-primary sm:text-sm">
                   POS
@@ -36,7 +41,7 @@ export function AppHeader() {
               <OfflineBadge />
             </div>
 
-            <div className="hidden flex-wrap items-center gap-2 text-[11px] text-muted sm:flex">
+            <div className="hidden flex-wrap items-center gap-2 text-[11px] text-muted md:flex">
               <span className="inline-flex items-center gap-1 font-medium">
                 <Scissors className="h-3 w-3 text-brand-orange" />
                 <span>Barber Shop</span>
@@ -60,9 +65,11 @@ export function AppHeader() {
           </div>
         </div>
 
-        {/* Live Daily Break-Even Neon Bar + Controls */}
-        <div className="flex w-full flex-wrap items-center justify-between gap-2 sm:gap-2.5 lg:w-auto lg:justify-end">
-          <BreakEvenBar />
+        {/* Live Daily Break-Even Neon Bar (Tablet/Desktop) + Controls */}
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
+          <div className="hidden md:block">
+            <BreakEvenBar />
+          </div>
 
           <div className="flex items-center gap-2">
             {isUnlocked ? (
@@ -84,10 +91,21 @@ export function AppHeader() {
                 <span className="hidden sm:inline">كاشير</span>
               </span>
             )}
+            <button
+              type="button"
+              onClick={() => setShowGuide(true)}
+              title="دليل التشغيل بالصور"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-brand-gold/40 bg-brand-gold/10 px-2.5 py-2 text-xs font-extrabold text-brand-gold transition hover:bg-brand-gold/20"
+            >
+              <HelpCircle className="h-4 w-4" />
+              <span className="hidden sm:inline">دليل</span>
+            </button>
             <ThemeToggle />
           </div>
         </div>
       </div>
+
+      {showGuide && <GuideTipsModal onClose={() => setShowGuide(false)} />}
     </header>
   );
 }

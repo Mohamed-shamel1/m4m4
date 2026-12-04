@@ -62,14 +62,14 @@ export function CustomersCreditPage() {
   return (
     <div className="space-y-4 pb-10">
       {toast && (
-        <div className="fixed bottom-6 left-4 z-40 rounded-2xl border border-status-success/50 bg-surface px-4 py-3 text-xs font-extrabold text-status-success shadow-neon-emerald">
+        <div className="fixed inset-x-3 top-16 z-40 rounded-2xl border border-status-success/50 bg-surface/95 px-4 py-3 text-center text-xs font-extrabold text-status-success shadow-neon-emerald backdrop-blur-md md:inset-x-auto md:bottom-6 md:left-6 md:top-auto md:text-right">
           {toast}
         </div>
       )}
 
       {/* Search & Filter Bar */}
-      <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-surface p-4">
-        <div className="relative min-w-[220px] flex-1">
+      <section className="flex flex-col gap-3 rounded-2xl border border-border bg-surface p-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="relative flex-1">
           <Search className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" />
           <input
             type="text"
@@ -80,11 +80,11 @@ export function CustomersCreditPage() {
           />
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center">
           <button
             type="button"
             onClick={() => setFilterMode('all')}
-            className={`rounded-xl border px-3.5 py-2 text-xs font-extrabold transition ${
+            className={`rounded-xl border px-3.5 py-2.5 text-xs font-extrabold transition ${
               filterMode === 'all'
                 ? 'border-brand-orange bg-brand-orange text-white shadow-neon-orange'
                 : 'border-border bg-elevated text-muted hover:text-primary'
@@ -96,14 +96,13 @@ export function CustomersCreditPage() {
           <button
             type="button"
             onClick={() => setFilterMode('credit')}
-            className={`rounded-xl border px-3.5 py-2 text-xs font-extrabold transition ${
+            className={`rounded-xl border px-3.5 py-2.5 text-xs font-extrabold transition ${
               filterMode === 'credit'
                 ? 'border-status-danger bg-status-danger text-white'
                 : 'border-border bg-elevated text-muted hover:text-primary'
             }`}
           >
-            عليهم حساب آجل (
-            {customers.filter((c) => c.unpaidCreditTotal > 0).length})
+            عليهم آجل ({customers.filter((c) => c.unpaidCreditTotal > 0).length})
           </button>
         </div>
       </section>

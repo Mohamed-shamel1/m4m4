@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">m4m4 POS</string>
+    <string name="title_activity_main">m4m4 POS</string>
+    <string name="package_name">com.m4m4.pos</string>
+    <string name="custom_url_scheme">com.m4m4.pos</string>
+</resources>

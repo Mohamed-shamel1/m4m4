@@ -10,10 +10,16 @@ export type ExpenseLogType =
   | 'drawer_expense'
   | 'pocket_expense'
   | 'barber_advance'
+  | 'cashier_advance'
   | 'void_log';
 
 export type SettingKey =
   | 'monthlyFixedCosts'
+  | 'fixedRent'
+  | 'fixedUtilities'
+  | 'fixedInternet'
+  | 'cashierSalary'
+  | 'cashierName'
   | 'ownerPin'
   | 'shopName'
   | 'shopPhone';
@@ -31,6 +37,7 @@ export interface TabSegment {
   startTime: number;
   endTime: number | null;
   hourlyRate: number;
+  pausedMs?: number;
 }
 
 export interface TabItem {
@@ -52,6 +59,9 @@ export interface ActiveTab {
   targetDurationMin: number | null;
   inBarberQueue: boolean;
   queueAddedAt: number | null;
+  preferredBarberId?: number | null;
+  preferredBarberName?: string | null;
+  queueNote?: string;
   createdAt: number;
   pausedAt: number | null;
   totalPausedMs: number;
