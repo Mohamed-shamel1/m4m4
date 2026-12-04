@@ -43,20 +43,21 @@ jobs:
         run: npm run cap:sync
 
       - name: Prepare Release Keystore (if GitHub Secrets are configured)
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        id: keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          echo "$KEYSTORE_B64" | base64 -d > android/m4m4-release.jks
-          cat <<EOF > android/keystore.properties
-          storeFile=m4m4-release.jks
-          storePassword=${STORE_PASS}
-          keyAlias=${KEY_ALIAS}
-          keyPassword=${KEY_PASS}
-          EOF
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > android/m4m4-release.jks
+            printf "storeFile=m4m4-release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n" \
+              "$STORE_PASS" "$KEY_ALIAS" "$KEY_PASS" > android/keystore.properties
+            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Build Debug APK (installable directly on phone)
         working-directory: android
@@ -65,7 +66,7 @@ jobs:
           ./gradlew assembleDebug --no-daemon
 
       - name: Build Signed Release APK (when keystore secrets exist)
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        if: steps.keystore.outputs.has_keystore == 'true'
         working-directory: android
         run: ./gradlew assembleRelease --no-daemon
 
@@ -77,7 +78,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Signed Release APK
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        if: steps.keystore.outputs.has_keystore == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: m4m4-pos-release-apk
